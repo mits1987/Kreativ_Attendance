@@ -18,18 +18,25 @@ def after_migrate():
 
 
 def sync_scheduled_jobs():
-	"""Sync scheduler_events from hooks.py to tabScheduled Job Type.
+	"""Register this app's scheduler_events in tabScheduled Job Type.
 
 	This mirrors what `frappe.core.doctype.scheduled_job_type.scheduled_job_type.sync_jobs`
 	does internally, but runs *after* app patches so custom cron jobs are registered
 	before the scheduler picks them up.
+
+	**Only `insert_events` is used, never `sync_jobs`.**  `sync_jobs()` ends with
+	`clear_events(hooks)`, which deletes every Scheduled Job Type whose method is
+	not in the hooks it was given.  Passing only this app's hooks therefore
+	deleted the jobs of every other app (frappe, erpnext, hrms, ...) on every
+	migrate - kreativ316 was left with 12 rows instead of 143.  `insert_events`
+	only adds the missing rows and never removes anything.
 	"""
 	hooks = frappe.get_hooks("scheduler_events", app_name="kreativ_attendance")
 	if not hooks:
 		return
 
-	from frappe.core.doctype.scheduled_job_type.scheduled_job_type import sync_jobs
-	sync_jobs(hooks)
+	from frappe.core.doctype.scheduled_job_type.scheduled_job_type import insert_events
+	insert_events(hooks)
 	frappe.db.commit()
 
 
