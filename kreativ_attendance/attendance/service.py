@@ -131,7 +131,10 @@ def delete_existing_shifts(year: int, month: int, employee: str = None,
     if exclude_employees:
         filters.append(["employee", "not in", list(exclude_employees)])
 
-    count = frappe.db.delete(DOCTYPE, filters=filters)
+    # frappe.db.delete() returns an empty tuple, not a row count - capture the
+    # affected row count from the cursor so the caller gets a real number.
+    frappe.db.delete(DOCTYPE, filters=filters)
+    count = frappe.db._cursor.rowcount or 0
     return count
 
 

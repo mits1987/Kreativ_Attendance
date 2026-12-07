@@ -6,6 +6,7 @@ The ZKTeco Config doctype now lives in this app too.
 """
 import base64
 import json
+import re
 import time
 
 import frappe
@@ -17,6 +18,8 @@ import requests
 
 JWT_CACHE_KEY = "zkteco_jwt_token"
 ZKTECO_FAILURE_CACHE_KEY = "zkteco_failure_streak"
+ROSTER_CACHE_KEY = "zkteco_roster"
+ROSTER_CACHE_TTL = 3600  # roster names change rarely - cache for an hour
 MAX_FAILURES = 15
 CIRCUIT_RESET_SECONDS = 1800  # auto-reset after 30 minutes
 
@@ -216,11 +219,124 @@ def fetch_zkteco_transactions(cfg, start_time, end_time, token=None, token_type=
         return []
 
 
+def fetch_zkteco_roster(cfg, token=None, token_type="Token"):
+    """Fetch the EasyTime Pro personnel roster.
+
+    The transactions endpoint carries no names at all (first_name/last_name are
+    always null there), so the personnel roster is the only place where the real
+    name of a device employee lives.
+
+    Returns {emp_code: {"first_name", "last_name", "department", "gender",
+    "hire_date", "birthday"}}. Empty dict when the device is unreachable.
+    """
+    if not token:
+        token, token_type = get_jwt_token()
+
+    base_url = f"http://{cfg.server_ip}:{cfg.server_port}/personnel/api/employees/"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"{token_type} {token}",
+    }
+
+    roster = {}
+    page, page_size = 1, 100
+    try:
+        while True:
+            resp = requests.get(
+                base_url,
+                headers=headers,
+                params={"page": page, "page_size": page_size},
+                timeout=30,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+
+            records = payload.get("data") if isinstance(payload, dict) else payload
+            if not records:
+                break
+
+            for rec in records:
+                code = str(rec.get("emp_code") or "").strip()
+                if not code:
+                    continue
+                dept = rec.get("department") or {}
+                roster[code] = {
+                    "first_name": (rec.get("first_name") or "").strip(),
+                    "last_name": (rec.get("last_name") or "").strip(),
+                    "department": dept.get("dept_name") if isinstance(dept, dict) else dept,
+                    "gender": (rec.get("gender") or "").strip(),
+                    "hire_date": (rec.get("hire_date") or "").strip(),
+                    "birthday": (rec.get("birthday") or "").strip(),
+                    "mobile": (rec.get("mobile") or "").strip(),
+                }
+
+            has_next = bool(payload.get("next")) if isinstance(payload, dict) else False
+            if not has_next and len(records) < page_size:
+                break
+            page += 1
+    except Exception as e:
+        frappe.log_error(f"Failed to fetch ZKTeco roster: {str(e)}", "ZKTeco Roster API Error")
+        return {}
+
+    return roster
+
+
+def get_device_roster(cfg=None, use_cache=True):
+    """Roster with a short-lived cache so a sync run does not re-fetch it per punch."""
+    if use_cache:
+        cached = frappe.cache().get_value(ROSTER_CACHE_KEY)
+        if cached:
+            return cached
+
+    cfg = cfg or frappe.get_single("ZKTeco Config")
+    roster = fetch_zkteco_roster(cfg)
+    if roster:
+        frappe.cache().set_value(ROSTER_CACHE_KEY, roster, expires_in_sec=ROSTER_CACHE_TTL)
+    return roster
+
+
+def _name_part(value):
+    """Lowercase, ascii-only fragment usable in an email local part."""
+    return re.sub(r"[^a-z0-9]+", "", (value or "").lower())
+
+
+def build_user_email(first_name, last_name):
+    """Company convention: first_last@kreativ.com (alizz_shahi@kreativ.com)."""
+    local = "_".join(x for x in (_name_part(first_name), _name_part(last_name)) if x)
+    return f"{local}@kreativ.com" if local else None
+
+
+def _roster_gender(value):
+    """Device gender (M/F) -> ERPNext Gender link."""
+    mapping = {"M": "Male", "F": "Female"}
+    gender = mapping.get((value or "").strip().upper())
+    if gender and frappe.db.exists("Gender", gender):
+        return gender
+    return "Other" if frappe.db.exists("Gender", "Other") else None
+
+
+def _roster_department(dept_name):
+    """Map a device department name to an ERPNext Department link (if it exists)."""
+    if not dept_name:
+        return None
+    return frappe.db.get_value("Department", {"department_name": dept_name}, "name")
+
+
+def _default_company():
+    companies = frappe.get_all("Company", filters={"is_group": 0}, pluck="name", limit=1)
+    if not companies:
+        companies = frappe.get_all("Company", pluck="name", limit=1)
+    return companies[0] if companies else None
+
+
 def auto_create_employee_from_transaction(transaction):
     """Auto-create Employee (and optionally User) from ZKTeco transaction.
+
+    The real name comes from the device roster (/personnel/api/employees/),
+    never from the transaction payload - transactions carry no names.
     Returns employee name if created/found, None if auto-creation is disabled or fails.
     """
-    emp_code = transaction.get("emp_code")
+    emp_code = str(transaction.get("emp_code") or "").strip()
     if not emp_code:
         return None
 
@@ -249,62 +365,81 @@ def auto_create_employee_from_transaction(transaction):
             return None
 
     # Check if employee already exists (double-check after config read)
-    existing = find_employee_by_code(transaction.get("emp_code"))
+    roster = get_device_roster(cfg)
+    existing = find_employee_by_code(emp_code, roster)
     if existing:
         return existing
 
-    # Extract name from device
-    first_name = transaction.get("first_name", "").strip()
-    last_name = transaction.get("last_name", "").strip()
-    
+    person = (roster or {}).get(emp_code) or {}
+    first_name = (person.get("first_name") or transaction.get("first_name") or "").strip()
+    last_name = (person.get("last_name") or transaction.get("last_name") or "").strip()
+
     if not first_name and not last_name:
-        # Device doesn't provide name - use emp_code as employee_name
-        # This makes it clear this is an auto-created employee that needs HR to update the name
-        employee_name = emp_code
-        first_name = "Employee"
-        last_name = emp_code
-    else:
-        employee_name = f"{first_name} {last_name}".strip()
+        # No name on the roster and none on the transaction: never create a
+        # placeholder "Employee <code>" record - it pollutes HR and payroll.
+        frappe.log_error(
+            f"Auto-create skipped for {emp_code}: device roster has no name for this code",
+            "ZKTeco Auto-Creation"
+        )
+        return None
+
+    employee_name = f"{first_name} {last_name}".strip()
 
     try:
         # Create User first if auto_create_user is enabled
         user_name = None
         if cfg.get("auto_create_user"):
-            user_email = f"{first_name.lower()}.{last_name.lower()}@kreativ.com".replace(" ", "")
-            if not frappe.db.exists("User", {"email": user_email}):
-                user = frappe.get_doc({
-                    "doctype": "User",
-                    "email": user_email,
-                    "first_name": first_name,
-                    "last_name": last_name,
-                    "enabled": 1,
-                    "user_type": "Website User",
-                    "roles": [{"role": "Employee"}],
-                })
-                user.insert(ignore_permissions=True)
-                frappe.db.commit()
-                user_name = user.name
+            user_email = build_user_email(first_name, last_name)
+            if user_email:
+                existing_user = frappe.db.get_value("User", {"email": user_email}, "name")
+                if existing_user:
+                    # link the existing user unless another active employee owns it
+                    owner = frappe.db.get_value(
+                        "Employee", {"user_id": existing_user, "status": "Active"}, "name"
+                    )
+                    if owner:
+                        frappe.log_error(
+                            f"User {user_email} is already linked to employee {owner} - "
+                            f"not linking it to the auto-created employee for code {emp_code}",
+                            "ZKTeco Auto-Creation"
+                        )
+                    else:
+                        user_name = existing_user
+                else:
+                    user = frappe.get_doc({
+                        "doctype": "User",
+                        "email": user_email,
+                        "first_name": first_name,
+                        "last_name": last_name,
+                        "enabled": 1,
+                        "user_type": "Website User",
+                        "roles": [{"role": "Employee"}],
+                    })
+                    user.insert(ignore_permissions=True)
+                    frappe.db.commit()
+                    user_name = user.name
 
         # Create Employee - don't set employee field (ERPNext auto-generates it from naming series)
         # Use attendance_device_id for matching with device emp_code
         emp = frappe.get_doc({
             "doctype": "Employee",
-            "first_name": first_name or "Employee",
-            "last_name": last_name or emp_code,
+            "first_name": first_name,
+            "last_name": last_name,
             "employee_name": employee_name,
             "user_id": user_name,  # Only set if User was created
-            "attendance_device_id": transaction.get("emp_code"),  # For future matching with device emp_code
+            "attendance_device_id": emp_code,  # For future matching with device emp_code
             "status": "Active",
-            "gender": "Male",  # Default, can be updated later
-            "date_of_birth": "1990-01-01",  # Default, can be updated later
-            "date_of_joining": get_datetime(f"{today()} 00:00:00").date(),  # Today as default
-            "company": frappe.defaults.get_user_default("Company") or frappe.get_all("Company", limit=1)[0].name if frappe.get_all("Company", limit=1) else None,
+            "gender": _roster_gender(person.get("gender")) or "Other",
+            "date_of_birth": person.get("birthday") or "1990-01-01",
+            "date_of_joining": person.get("hire_date") or get_datetime(f"{today()} 00:00:00").date(),
+            "company": _default_company(),
+            "department": _roster_department(person.get("department")),
         })
         emp.insert(ignore_permissions=True)
         frappe.db.commit()
 
         frappe.log_error(
-            f"Auto-created Employee {emp.name} ({emp_code}) from ZKTeco device",
+            f"Auto-created Employee {emp.name} ({employee_name}) for device code {emp_code}",
             "ZKTeco Auto-Creation"
         )
 
@@ -315,8 +450,25 @@ def auto_create_employee_from_transaction(transaction):
         return None
 
 
-def find_employee_by_code(emp_code):
-    """Find employee by employee, user_id, or attendance_device_id."""
+def find_employee_by_code(emp_code, roster=None):
+    """Resolve a device emp_code to an Employee.
+
+    attendance_device_id is the authoritative mapping (it survives an employee
+    rename), so it is checked first. The HR-EMP-<code> name convention is only
+    used as a fallback and only when the device roster agrees that it is the
+    same person - otherwise a code could silently steal another employee's
+    attendance.
+    """
+    emp_code = str(emp_code or "").strip()
+    if not emp_code:
+        return None
+
+    if frappe.db.has_column("Employee", "attendance_device_id"):
+        employee = frappe.db.get_value("Employee", {"attendance_device_id": emp_code}, "name")
+        if employee:
+            return employee
+
+    # Legacy: employee/user_id equal to the raw code
     employee = frappe.db.get_value("Employee", {"employee": emp_code}, "name")
     if employee:
         return employee
@@ -325,12 +477,29 @@ def find_employee_by_code(emp_code):
     if employee:
         return employee
 
-    if frappe.db.has_column("Employee", "attendance_device_id"):
-        employee = frappe.db.get_value("Employee", {"attendance_device_id": emp_code}, "name")
-        if employee:
+    # Imported employees follow the HR-EMP-<code> convention
+    employee = frappe.db.get_value("Employee", {"name": f"HR-EMP-{emp_code}"}, "name")
+    if employee:
+        if roster is None:
+            roster = get_device_roster()
+        person = (roster or {}).get(emp_code) or {}
+        device_name = f"{person.get('first_name', '')} {person.get('last_name', '')}".strip()
+        erp_name = (frappe.db.get_value("Employee", employee, "employee_name") or "").strip()
+        if device_name and erp_name and _same_person(device_name, erp_name):
             return employee
+        frappe.log_error(
+            f"Device code {emp_code} would map to {employee} ({erp_name}) but the roster "
+            f"says '{device_name}' - not auto-linking",
+            "ZKTeco Employee Mapping"
+        )
 
     return None
+
+
+def _same_person(a, b):
+    """Compare two names ignoring case, spaces and punctuation."""
+    clean = lambda s: re.sub(r"[^a-z0-9]", "", (s or "").lower())
+    return clean(a) == clean(b)
 
 
 def create_employee_checkin(transaction):
