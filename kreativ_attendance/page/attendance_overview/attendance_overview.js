@@ -238,9 +238,12 @@ frappe.pages['attendance-overview'].on_page_load = function(wrapper) {
 
 	function anomaly_list_route(employee) {
 		var last_day = frappe.datetime.month_end(state.year + '-' + String(state.month).padStart(2, '0') + '-01');
+		// Convert dates to user's date format (dd-mm-yyyy) so the Between filter works
+		var from = frappe.datetime.str_to_user(state.year + '-' + String(state.month).padStart(2, '0') + '-01');
+		var to = frappe.datetime.str_to_user(last_day);
 		frappe.route_options = {
 			status: ['in', ['Anomaly', 'Missing Check-Out']],
-			shift_date: ['between', [state.year + '-' + String(state.month).padStart(2, '0') + '-01', last_day]],
+			shift_date: ['between', [from, to]],
 		};
 		if (employee) frappe.route_options.employee = employee;
 		frappe.set_route('List', 'KG Employee Attendance Shift', 'List');

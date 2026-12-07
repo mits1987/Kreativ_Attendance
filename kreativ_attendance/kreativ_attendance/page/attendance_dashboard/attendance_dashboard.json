@@ -1,19 +1,29 @@
 {
  "content": null,
+ "creation": "2026-07-22 14:27:53.247117",
  "docstatus": 0,
  "doctype": "Page",
  "icon": "calendar",
- "modified": "2026-07-06 00:00:00.000000",
+ "idx": 0,
+ "modified": "2026-12-07 14:09:58.084004",
+ "modified_by": "Administrator",
  "module": "Kreativ Attendance",
  "name": "attendance-dashboard",
  "owner": "Administrator",
  "page_name": "attendance-dashboard",
  "roles": [
-  {"role": "System Manager"},
-  {"role": "HR Manager"},
-  {"role": "HR User"}
+  {
+   "role": "System Manager"
+  },
+  {
+   "role": "HR Manager"
+  },
+  {
+   "role": "HR User"
+  }
  ],
  "script": null,
+ "shared_page": 0,
  "standard": "Yes",
  "style": null,
  "system_page": 0,

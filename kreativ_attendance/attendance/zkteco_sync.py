@@ -216,6 +216,105 @@ def fetch_zkteco_transactions(cfg, start_time, end_time, token=None, token_type=
         return []
 
 
+def auto_create_employee_from_transaction(transaction):
+    """Auto-create Employee (and optionally User) from ZKTeco transaction.
+    Returns employee name if created/found, None if auto-creation is disabled or fails.
+    """
+    emp_code = transaction.get("emp_code")
+    if not emp_code:
+        return None
+
+    cfg = frappe.get_single("ZKTeco Config")
+    
+    # Check if auto-creation is enabled
+    if not cfg.get("auto_create_employee"):
+        return None
+
+    # Check ignore codes
+    ignore_codes = [c.strip() for c in (cfg.get("auto_create_ignore_codes") or "").split(",") if c.strip()]
+    if emp_code in ignore_codes:
+        frappe.log_error(f"Auto-create skipped for ignored code: {emp_code}", "ZKTeco Auto-Creation")
+        return None
+
+    # Check lookback days - only create if punch is within lookback period
+    lookback_days = int(cfg.get("auto_create_lookback_days") or 30)
+    punch_time = transaction.get("punch_time")
+    if punch_time:
+        punch_dt = get_datetime(punch_time)
+        if punch_dt < get_datetime(f"{today()} 00:00:00") - timedelta(days=lookback_days):
+            frappe.log_error(
+                f"Auto-create skipped for {emp_code}: punch time {punch_time} older than {lookback_days} days",
+                "ZKTeco Auto-Creation"
+            )
+            return None
+
+    # Check if employee already exists (double-check after config read)
+    existing = find_employee_by_code(transaction.get("emp_code"))
+    if existing:
+        return existing
+
+    # Extract name from device
+    first_name = transaction.get("first_name", "").strip()
+    last_name = transaction.get("last_name", "").strip()
+    
+    if not first_name and not last_name:
+        # Device doesn't provide name - use emp_code as employee_name
+        # This makes it clear this is an auto-created employee that needs HR to update the name
+        employee_name = emp_code
+        first_name = "Employee"
+        last_name = emp_code
+    else:
+        employee_name = f"{first_name} {last_name}".strip()
+
+    try:
+        # Create User first if auto_create_user is enabled
+        user_name = None
+        if cfg.get("auto_create_user"):
+            user_email = f"{first_name.lower()}.{last_name.lower()}@kreativ.com".replace(" ", "")
+            if not frappe.db.exists("User", {"email": user_email}):
+                user = frappe.get_doc({
+                    "doctype": "User",
+                    "email": user_email,
+                    "first_name": first_name,
+                    "last_name": last_name,
+                    "enabled": 1,
+                    "user_type": "Website User",
+                    "roles": [{"role": "Employee"}],
+                })
+                user.insert(ignore_permissions=True)
+                frappe.db.commit()
+                user_name = user.name
+
+        # Create Employee - don't set employee field (ERPNext auto-generates it from naming series)
+        # Use attendance_device_id for matching with device emp_code
+        emp = frappe.get_doc({
+            "doctype": "Employee",
+            "first_name": first_name or "Employee",
+            "last_name": last_name or emp_code,
+            "employee_name": employee_name,
+            "user_id": user_name,  # Only set if User was created
+            "attendance_device_id": transaction.get("emp_code"),  # For future matching with device emp_code
+            "status": "Active",
+            "gender": "Male",  # Default, can be updated later
+            "date_of_birth": "1990-01-01",  # Default, can be updated later
+            "date_of_joining": get_datetime(f"{today()} 00:00:00").date(),  # Today as default
+            "company": frappe.defaults.get_user_default("Company") or frappe.get_all("Company", limit=1)[0].name if frappe.get_all("Company", limit=1) else None,
+        })
+        emp.insert(ignore_permissions=True)
+        frappe.db.commit()
+
+        frappe.log_error(
+            f"Auto-created Employee {emp.name} ({emp_code}) from ZKTeco device",
+            "ZKTeco Auto-Creation"
+        )
+
+        return emp.name
+
+    except Exception as e:
+        frappe.log_error(f"Auto-creation failed for {emp_code}: {str(e)}", "ZKTeco Auto-Creation")
+        return None
+
+
 def find_employee_by_code(emp_code):
     """Find employee by employee, user_id, or attendance_device_id."""
     employee = frappe.db.get_value("Employee", {"employee": emp_code}, "name")
@@ -253,10 +352,13 @@ def create_employee_checkin(transaction):
 
         employee = find_employee_by_code(emp_code)
         if not employee:
-            frappe.log_error(
-                f"Employee not found for code: {emp_code}", "ZKTeco Employee Mapping"
-            )
-            return False
+            # Try auto-creation if enabled in config
+            employee = auto_create_employee_from_transaction(transaction)
+            if not employee:
+                frappe.log_error(
+                    f"Employee not found for code: {emp_code}", "ZKTeco Employee Mapping"
+                )
+                return False
 
         if isinstance(punch_time, str):
             punch_datetime = get_datetime(punch_time)
@@ -324,6 +426,7 @@ def create_employee_checkin(transaction):
             }
         )
         checkin.insert(ignore_permissions=True)
+        frappe.db.commit()
 
         # Non-standard states (Break/Overtime) are payroll-relevant: log so
         # they show up in Error Log even before the quality gate runs.

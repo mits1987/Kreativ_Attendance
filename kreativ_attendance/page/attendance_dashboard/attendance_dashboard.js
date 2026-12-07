@@ -325,9 +325,13 @@ frappe.pages['attendance-dashboard'].on_page_load = function (wrapper) {
 
 	/** Open the employee's Employee Checkin list for the whole month. */
 	function open_punches(r) {
+		// Convert YYYY-MM-DD dates to user's date format (dd-mm-yyyy) so the
+		// Between filter on the Datetime field parses correctly.
+		var from = frappe.datetime.str_to_user(r.month_from);
+		var to = frappe.datetime.str_to_user(r.month_to);
 		frappe.route_options = {
 			employee: r.employee,
-			time: ['Between', [r.month_from, r.month_to]],
+			time: ['Between', [from, to]],
 		};
 		frappe.set_route('List', 'Employee Checkin');
 	}
@@ -463,18 +467,33 @@ frappe.pages['attendance-dashboard'].on_page_load = function (wrapper) {
 			.on('click', do_unreview).appendTo($bar);
 		$p.append($bar);
 
+		// Helper: open KG Employee Attendance Shift list for an employee's anomalies
+		function open_anomalies_for_employee(employee, employee_name) {
+			var last_day = frappe.datetime.month_end(state.year + '-' + String(state.month).padStart(2, '0') + '-01');
+			var from = frappe.datetime.str_to_user(state.year + '-' + String(state.month).padStart(2, '0') + '-01');
+			var to = frappe.datetime.str_to_user(last_day);
+
+			frappe.route_options = {
+				status: ['in', ['Anomaly', 'Missing Check-Out']],
+				employee: employee,
+				shift_date: ['between', [from, to]],
+			};
+			frappe.set_route('List', 'KG Employee Attendance Shift', 'List');
+		}
+
 		const $t = $(`<table class="table kg-table"><thead><tr>
 			<th>${__('Employee')}</th><th class="r">${__('Hours')}</th>
 			<th class="r">${__('WD')}</th><th class="r">${__('PD')}</th>
 			<th class="r">${__('WO')}</th><th class="r">${__('PH')}</th>
 			<th class="r"><b>${__('Pay Days')}</b></th>
 			<th class="r">${__('OT hrs')}</th><th class="r">${__('OT ₹')}</th>
-			<th>${__('Status')}</th><th></th>
+			<th>${__('Status')}</th><th class="r">${__('Anomalies')}</th><th></th>
 		</tr></thead><tbody></tbody></table>`);
 		const $b = $t.find('tbody');
 
 		state.rows.forEach((r) => {
 			const warn = (r.warnings || []).length;
+			const anomaly_count = r.anomaly_count || 0;
 			const $tr = $(`<tr class="${warn ? 'kg-warn-row' : ''}">
 				<td><b>${frappe.utils.escape_html(r.employee_name || '')}</b>
 					${warn ? `<div class="kg-warn">${r.warnings.map(frappe.utils.escape_html).join(' · ')}</div>` : ''}</td>
@@ -487,11 +506,16 @@ frappe.pages['attendance-dashboard'].on_page_load = function (wrapper) {
 				<td class="r">${fmt(r.ot_hours)}</td>
 				<td class="r">${r.ot_amount ? format_currency(r.ot_amount) : '—'}</td>
 				<td><span class="kg-pill kg-pill-${(r.status || '').toLowerCase()}">${r.status}</span></td>
+				<td class="r"><a href="#" class="kg-anomaly-link" data-emp="${r.employee}" style="color:#ff4d4d; font-weight:600; cursor:pointer;">${anomaly_count}</a></td>
 				<td class="kg-actions"></td>
 			</tr>`);
 			$(`<button class="btn btn-xs btn-default">${__('Open')}</button>`)
 				.on('click', () => frappe.set_route('Form', 'KG Monthly Attendance Summary', r.name))
 				.appendTo($tr.find('.kg-actions'));
+			$tr.find('.kg-anomaly-link').on('click', function(e) {
+				e.preventDefault();
+				open_anomalies_for_employee(r.employee, r.employee_name);
+			});
 			$b.append($tr);
 		});
 

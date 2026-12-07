@@ -254,12 +254,22 @@ frappe.pages['attendance-dashboard'].on_page_load = function(wrapper) {
 
 	function anomaly_list_route(employee) {
 		var last_day = frappe.datetime.month_end(state.year + '-' + String(state.month).padStart(2, '0') + '-01');
-		frappe.route_options = {
-			status: ['in', ['Anomaly', 'Missing Check-Out']],
-			shift_date: ['between', [state.year + '-' + String(state.month).padStart(2, '0') + '-01', last_day]],
+		// Convert dates to user's date format (dd-mm-yyyy) so the Between filter works
+		var from = frappe.datetime.str_to_user(state.year + '-' + String(state.month).padStart(2, '0') + '-01');
+		var to = frappe.datetime.str_to_user(last_day);
+		
+		// Manually construct URL with shift_date filter to ensure it's passed correctly
+		var params = {
+			status: JSON.stringify(['in', ['Anomaly', 'Missing Check-Out']]),
+			employee: employee,
+			shift_date: JSON.stringify(['between', [from, to]]),
 		};
-		if (employee) frappe.route_options.employee = employee;
-		frappe.set_route('List', 'KG Employee Attendance Shift', 'List');
+		
+		var query = Object.keys(params).map(function(k) {
+			return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]);
+		}).join('&');
+		
+		frappe.set_route('List', 'KG Employee Attendance Shift', 'List?' + query);
 	}
 
 	function load() {

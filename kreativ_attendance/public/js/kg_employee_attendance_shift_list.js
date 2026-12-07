@@ -24,6 +24,35 @@ var LONG_SESSION_HOURS = 13;
 var LONG_SESSION_SECONDS = LONG_SESSION_HOURS * 3600;
 var _threshold_loaded = false;
 
+// ============================================================================
+// FILTER FIX — convert shift_date filter from YYYY-MM-DD to user's date format
+// The dashboard passes shift_date in YYYY-MM-DD, but the system expects dd-mm-yyyy
+// ============================================================================
+
+frappe.listview_settings['KG Employee Attendance Shift'].onload = function(listview) {
+    // Hook into the filter processing to convert shift_date format
+    var original_get_filters = listview.get_filters_for_args;
+    if (original_get_filters) {
+        listview.get_filters_for_args = function(args) {
+            var filters = original_get_filters.call(this, args);
+            if (filters && Array.isArray(filters)) {
+                filters.forEach(function(f) {
+                    if (f[0] === 'shift_date' && f[1] === 'between' && Array.isArray(f[3])) {
+                        var from = f[3][0];
+                        var to = f[3][1];
+                        // Convert YYYY-MM-DD to dd-mm-yyyy if needed
+                        if (from && from.match(/^\d{4}-\d{2}-\d{2}$/)) {
+                            f[3][0] = from.split('-').reverse().join('-');
+                            f[3][1] = to.split('-').reverse().join('-');
+                        }
+                    }
+                });
+            }
+            return filters;
+        };
+    }
+};
+
 // Fields the classifier needs on every row.
 frappe.listview_settings['KG Employee Attendance Shift'].add_fields = [
     'status', 'locked', 'anomaly_reason', 'manual_correction',
@@ -121,10 +150,16 @@ frappe.listview_settings['KG Employee Attendance Shift'].refresh = function(list
             has_data: listview.data !== undefined,
             data_type: typeof listview.data,
             is_array: Array.isArray(listview.data),
-            data_length: Array.isArray(listview.data) ? listview.data.length : 'N/A'
+            data_length: Array.isArray(listview.data) ? listview.data.length : 'N/A',
+            has_wrapper: !!listview.wrapper,
+            wrapper_type: listview.wrapper ? typeof listview.wrapper : 'undefined'
         });
         if (!Array.isArray(listview.data)) {
             console.log('KG ListView: data not ready, skipping row processing');
+            return;
+        }
+        if (!listview.wrapper || !listview.wrapper.find) {
+            console.log('KG ListView: wrapper not ready, skipping row processing');
             return;
         }
         console.log('KG ListView: processing rows, data length:', listview.data.length);
