@@ -164,7 +164,14 @@ def get_jwt_token():
 
 
 def fetch_zkteco_transactions(cfg, start_time, end_time, token=None, token_type="Token"):
-    """Fetch transactions from EasyTime Pro API with pagination."""
+    """Fetch transactions from EasyTime Pro API with pagination.
+
+    The JWT can expire in the middle of a long pagination walk. A 401 there
+    used to abort the whole fetch and return an empty list, which the sync
+    then treated as "nothing to import" - the punches were silently skipped
+    until the lookback window came round again. On a 401 the cached token is
+    dropped, a new one is fetched and the same page is retried.
+    """
     server_ip = cfg.server_ip
     server_port = cfg.server_port
     if not token:
@@ -172,10 +179,13 @@ def fetch_zkteco_transactions(cfg, start_time, end_time, token=None, token_type=
 
     base_url = f"http://{server_ip}:{server_port}/iclock/api/transactions/"
 
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"{token_type} {token}",
-    }
+    def _headers(tok, ttype):
+        return {
+            "Content-Type": "application/json",
+            "Authorization": f"{ttype} {tok}",
+        }
+
+    headers = _headers(token, token_type)
 
     params = {
         "start_time": start_time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -191,6 +201,14 @@ def fetch_zkteco_transactions(cfg, start_time, end_time, token=None, token_type=
             params["page"] = page
             params["page_size"] = page_size
             resp = requests.get(base_url, headers=headers, params=params, timeout=30)
+
+            if resp.status_code == 401:
+                # token expired mid-walk - get a fresh one and retry this page
+                frappe.cache().delete_value(JWT_CACHE_KEY)
+                token, token_type = get_jwt_token()
+                headers = _headers(token, token_type)
+                resp = requests.get(base_url, headers=headers, params=params, timeout=30)
+
             resp.raise_for_status()
 
             data = resp.json()
