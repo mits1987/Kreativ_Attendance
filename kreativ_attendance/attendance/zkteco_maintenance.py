@@ -546,11 +546,38 @@ def purge_phantom_checkins(tolerance_minutes=5, dry_run=True):
     if dry_run:
         return report
 
-    names = [p["name"] for p in phantoms]
-    frappe.db.sql(
-        f"DELETE FROM `{SHIFT_TABLE}` WHERE check_in_record IN ({_sql_in(names)}) "
-        f"OR check_out_record IN ({_sql_in(names)})"
-    )
     report["deleted"] = _delete_checkins(names)
     frappe.db.commit()
+    return report
+
+
+def sync_checkin_employee_names(dry_run=True):
+    """Refresh the denormalised employee_name on Employee Checkin rows.
+
+    Employee Checkin copies Employee.employee_name at insert time and never
+    updates it, so a renamed employee leaves its old name on every check-in
+    row - the list view then shows "Employee 131" even though the Employee
+    record says ALIZZ SHAHI.
+    """
+    rows = frappe.db.sql(
+        "SELECT c.name, c.employee, c.employee_name, e.employee_name "
+        "FROM `tabEmployee Checkin` c JOIN tabEmployee e ON e.name = c.employee "
+        "WHERE IFNULL(c.employee_name, '') != e.employee_name ORDER BY c.time"
+    )
+    report = {"mismatched": len(rows), "updated": 0, "rows": []}
+    for name, employee, stored, actual in rows:
+        report["rows"].append(
+            {"name": name, "employee": employee, "stored": stored, "actual": actual}
+        )
+    if dry_run:
+        return report
+
+    for row in report["rows"]:
+        frappe.db.sql(
+            "UPDATE `tabEmployee Checkin` SET employee_name = %s, modified = NOW(6) "
+            "WHERE name = %s",
+            (row["actual"], row["name"]),
+        )
+    frappe.db.commit()
+    report["updated"] = len(report["rows"])
     return report
