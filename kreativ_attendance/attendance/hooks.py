@@ -34,6 +34,33 @@ def on_employee_validate(doc, method=None):
     )
 
 
+def on_employee_updated(doc, method=None):
+    """Propagate a changed Employee name to the denormalised employee_name columns.
+
+    Employee Checkin copies Employee.employee_name at insert time and never
+    updates it, so a renamed employee leaves the old name on every check-in
+    row - the desk list view then shows "Employee 131" even though the Employee
+    record says ALIZZ SHAHI. Same for the persisted name columns on
+    KG Employee Attendance Shift and KG Monthly Attendance Summary.
+    """
+    from kreativ_attendance.attendance.employee_names import propagate_employee_name
+
+    try:
+        propagate_employee_name(doc.name)
+    except Exception:
+        # Never block an Employee save on a cosmetic name refresh. The names
+        # are repaired in bulk by employee_names.sync_all_employee_names().
+        frappe.log_error(
+            title="Employee name propagation failed",
+            message=frappe.get_traceback(),
+        )
+
+
+def on_employee_renamed(doc, method=None, old=None, new=None, merge=None):
+    """Same propagation, after the Employee document itself was renamed."""
+    on_employee_updated(doc, method)
+
+
 def _enqueue_recalc(doc):
     # Deduplicate per employee-month: a 5-minute device sync inserts many
     # checkins for the same employee, and each full-month rebuild is

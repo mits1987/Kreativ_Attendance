@@ -52,6 +52,9 @@ doc_events = {
     },
     "Employee": {
         "validate": "kreativ_attendance.attendance.hooks.on_employee_validate",
+        # A renamed employee must not leave the old name on its check-ins.
+        "on_update": "kreativ_attendance.attendance.hooks.on_employee_updated",
+        "after_rename": "kreativ_attendance.attendance.hooks.on_employee_renamed",
     },
     "Salary Slip": {
         # Payroll lock only. WhatsApp delivery: kreativ_notification.
