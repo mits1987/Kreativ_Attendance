@@ -24,20 +24,35 @@ cannot change a salary figure.
 """
 import frappe
 
-# physical table names - raw SQL needs the prefixed table, the bare doctype
-# name is not a table
-CHECKIN_TABLE = "tabEmployee Checkin"
-SHIFT_TABLE = "tabKG Employee Attendance Shift"
-SUMMARY_TABLE = "tabKG Monthly Attendance Summary"
-
-# (table, extra WHERE clause). The extra clauses keep payroll-final rows
-# untouched: a locked shift and a Locked summary are the frozen record of what
-# was paid, and their name column is part of that frozen artefact.
+# (doctype, physical table, extra WHERE clause). The extra clauses keep
+# payroll-final rows untouched: a locked shift and a Locked summary are the
+# frozen record of what was paid, and their name column is part of that
+# frozen artefact.
+#
+# The extra clauses use the table alias "s" - every statement below aliases
+# the target table as "s", and the alias is required because the JOIN against
+# tabEmployee also has a `status` column.
+#
+# Not every site has every doctype installed, so the doctype name is kept
+# alongside the physical table name - frappe.db.table_exists() wants the
+# doctype, raw SQL wants the prefixed table.
 TARGETS = (
-    (CHECKIN_TABLE, ""),
-    (SHIFT_TABLE, " AND IFNULL(locked, 0) = 0"),
-    (SUMMARY_TABLE, " AND IFNULL(status, 'Draft') != 'Locked'"),
+    ("Employee Checkin", "tabEmployee Checkin", ""),
+    ("KG Employee Attendance Shift", "tabKG Employee Attendance Shift",
+     " AND IFNULL(s.locked, 0) = 0"),
+    ("KG Monthly Attendance Summary", "tabKG Monthly Attendance Summary",
+     " AND IFNULL(s.status, 'Draft') != 'Locked'"),
+    ("Salary Structure Assignment", "tabSalary Structure Assignment", ""),
 )
+
+
+def _table_exists(doctype):
+    """True if the doctype's table is present in this site.
+
+    Not every site has every doctype installed - a missing table must not
+    make an Employee save fail.
+    """
+    return bool(frappe.db.table_exists(doctype))
 
 
 def _update(table, extra, name, employee):
@@ -47,8 +62,8 @@ def _update(table, extra, name, employee):
     rowcount has to be read off the cursor.
     """
     frappe.db.sql(
-        f"UPDATE `{table}` SET employee_name = %s, modified = NOW(6) "
-        f"WHERE employee = %s{extra} AND IFNULL(employee_name, '') != %s",
+        f"UPDATE `{table}` s SET employee_name = %s, modified = NOW(6) "
+        f"WHERE s.employee = %s{extra} AND IFNULL(s.employee_name, '') != %s",
         (name, employee, name),
     )
     return frappe.db._cursor.rowcount or 0
@@ -67,18 +82,19 @@ def propagate_employee_name(employee, dry_run=False):
         return {"employee": employee, "name": None, "updated": {}}
 
     updated = {}
-    for table, extra in TARGETS:
-        where = f"employee = %s{extra}"
+    for doctype, table, extra in TARGETS:
+        if not _table_exists(doctype):
+            continue
         if dry_run:
             count = frappe.db.sql(
-                f"SELECT COUNT(*) FROM `{table}` WHERE {where} "
-                "AND IFNULL(employee_name, '') != %s",
+                f"SELECT COUNT(*) FROM `{table}` s WHERE s.employee = %s{extra} "
+                "AND IFNULL(s.employee_name, '') != %s",
                 (employee, name),
             )[0][0]
         else:
             count = _update(table, extra, name, employee)
         if count:
-            updated[table] = count
+            updated[doctype] = count
 
     return {"employee": employee, "name": name, "updated": updated}
 
@@ -86,23 +102,38 @@ def propagate_employee_name(employee, dry_run=False):
 def sync_all_employee_names(dry_run=True):
     """Repo-wide repair: propagate every Employee's name to the denormalised columns.
 
-    Returns {employees, mismatches_before, updated: {table: rows}, details}.
+    Returns {employees, mismatches_before, mismatches_by_table, updated: {table: rows}, details}.
     """
-    rows = frappe.db.sql(
-        "SELECT c.name, c.employee, c.employee_name, e.employee_name "
-        "FROM `tabEmployee Checkin` c JOIN tabEmployee e ON e.name = c.employee "
-        "WHERE IFNULL(c.employee_name, '') != e.employee_name ORDER BY c.time"
-    )
-
     details = []
-    updated = {}
-    for name, employee, stored, actual in rows:
-        details.append(
-            {"row": name, "employee": employee, "stored": stored, "actual": actual}
-        )
+    mismatches_by_table = {}
 
+    for doctype, table, extra in TARGETS:
+        if not _table_exists(doctype):
+            mismatches_by_table[doctype] = "table not present in this site"
+            continue
+        rows = frappe.db.sql(
+            f"SELECT s.name, s.employee, s.employee_name, e.employee_name "
+            f"FROM `{table}` s JOIN tabEmployee e ON e.name = s.employee "
+            f"WHERE IFNULL(s.employee_name, '') != e.employee_name{extra} "
+            f"ORDER BY s.name"
+        )
+        mismatches_by_table[doctype] = len(rows)
+        for name, employee, stored, actual in rows:
+            details.append(
+                {
+                    "table": doctype,
+                    "row": name,
+                    "employee": employee,
+                    "stored": stored,
+                    "actual": actual,
+                }
+            )
+
+    updated = {}
     if not dry_run:
-        for table, extra in TARGETS:
+        for doctype, table, extra in TARGETS:
+            if not _table_exists(doctype):
+                continue
             frappe.db.sql(
                 f"UPDATE `{table}` s JOIN tabEmployee e ON e.name = s.employee "
                 f"SET s.employee_name = e.employee_name, s.modified = NOW(6) "
@@ -110,12 +141,13 @@ def sync_all_employee_names(dry_run=True):
             )
             count = frappe.db._cursor.rowcount or 0
             if count:
-                updated[table] = count
+                updated[doctype] = count
         frappe.db.commit()
 
     return {
         "employees": len(set(d["employee"] for d in details)),
         "mismatches_before": len(details),
+        "mismatches_by_table": mismatches_by_table,
         "updated": updated,
         "details": details,
     }
