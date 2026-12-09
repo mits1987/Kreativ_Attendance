@@ -14,6 +14,10 @@ from kreativ_attendance.attendance.pairing import (
     format_hhmm,
     seconds_from_hours,
 )
+from kreativ_attendance.attendance.verification import (
+    restore_verifications,
+    snapshot_verifications,
+)
 
 
 def _default_standard_seconds() -> int:
@@ -234,6 +238,27 @@ def recalculate_period(year: int, month: int, employee: str = None) -> dict:
         year, month, employee=employee, exclude_employees=locked_emps
     )
 
+    # Verifications are stored on the shift rows, and this function deletes
+    # and recreates every one of them. Without a snapshot, a verification the
+    # operator made an hour ago would silently vanish on the next 5-minute
+    # device sync and the month would block again for no visible reason.
+    # verification.snapshot_verifications/restore_verifications exist for
+    # exactly this and were never wired up.
+    #
+    # The snapshot covers the whole month (not just the employee being
+    # recalculated): restore_verifications only re-applies a verification to a
+    # row whose duration is unchanged, so rows belonging to other employees
+    # are simply set back to the value they already have.
+    snapshot = snapshot_verifications(
+        employees=None,
+        start=period_start.date(),
+        end=period_end.date(),
+    ) if not employee else snapshot_verifications(
+        employees=[employee],
+        start=period_start.date(),
+        end=period_end.date(),
+    )
+
     total_paired = 0
     total_anomalies = 0
     emps_processed = 0
@@ -283,12 +308,20 @@ def recalculate_period(year: int, month: int, employee: str = None) -> dict:
             total_anomalies += 1
 
     frappe.db.commit()
+
+    # Re-apply the verifications onto the rebuilt rows.
+    verification_result = restore_verifications(
+        snapshot, period_start.date(), period_end.date()
+    )
+
     return {
         "employees": emps_processed,
         "paired": total_paired,
         "anomalies": total_anomalies,
         "deleted": deleted,
         "skipped_locked": sorted(locked_emps) if not employee else [],
+        "verifications_restored": verification_result.get("restored", 0),
+        "verifications_dropped": verification_result.get("dropped", []),
         "period": f"{year}-{month:02d}",
     }
 

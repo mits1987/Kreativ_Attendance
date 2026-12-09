@@ -62,6 +62,7 @@ def month_summary(year: int = None, month: int = None) -> dict:
 
     # Build per-employee aggregation
     emp_data = {}
+    worked_dates = {}
     for s in shifts:
         emp = s.employee
         if emp not in emp_data:
@@ -74,13 +75,22 @@ def month_summary(year: int = None, month: int = None) -> dict:
                 "overtime_seconds": 0,
                 "anomalies": 0,
             }
+            worked_dates[emp] = set()
         d = emp_data[emp]
         if s.status == "Paired" or s.status == "Manual":
-            d["present_days"] += 1
+            # A shift row is an IN/OUT PAIR, not a day. One row per paired
+            # shift means two rows on the same date are one day of presence,
+            # so present days are counted as DISTINCT DATES — the same way
+            # the shift summary report counts them. Counting rows made the
+            # dashboard disagree with the report by construction.
+            worked_dates[emp].add(str(s.shift_date))
             d["worked_seconds"] += s.worked_seconds or 0
             d["overtime_seconds"] += s.overtime_seconds or 0
         if s.status in ("Anomaly", "Missing Check-Out"):
             d["anomalies"] += 1
+
+    for emp, d in emp_data.items():
+        d["present_days"] = len(worked_dates[emp])
 
     # Totals
     totals = {
@@ -216,23 +226,31 @@ def preview_payroll(year: int = None, month: int = None) -> dict:
 
     Returns per-employee salary breakdown using KG Monthly Attendance Summary
     data + Employee custom fields (kg_basic, etc.) + payroll_math.compute_salary().
+
+    ONE SOURCE OF TRUTH: pay days and the proration divisor are read straight
+    off the summary row, not recomputed here. The preview used to rebuild
+    pay_days from PD + WO + PH while the summary applied the absent-deduction
+    rule, so the two disagreed on every row where the rule bit.
     """
     frappe.only_for(ALLOWED_ROLES)
     if not year or not month:
         frappe.throw(_("Both year and month are required"))
     year, month = int(year), int(month)
 
-    from calendar import monthrange
-    from kreativ_attendance.attendance.payroll_math import compute_salary
+    from kreativ_attendance.attendance.payroll_math import compute_salary, lwf_for_month
+    from kreativ_attendance.attendance import settings as kg_settings
 
-    days_in_month = monthrange(year, month)[1]
+    lwf_amount = float(kg_settings.get("lwf_amount", 6) or 0)
+    lwf_months = kg_settings.get("lwf_months", "6,12")
+    lwf = lwf_for_month(month, lwf_months, lwf_amount)
 
     summaries = frappe.get_all(
         "KG Monthly Attendance Summary",
         filters={"period_year": year, "period_month": month},
-        fields=["employee", "employee_name", "pd", "wo", "ph", "pay_days",
+        fields=["name", "employee", "employee_name", "pd", "wo", "ph", "pay_days",
                 "ot_hours", "ot_amount", "standard_hours", "total_hours",
-                "wd", "rate_of_wages", "anomaly_count"],
+                "wd", "rate_of_wages", "anomaly_count", "days_in_month",
+                "bonus_amount"],
         order_by="employee",
     )
     if not summaries:
@@ -248,23 +266,29 @@ def preview_payroll(year: int = None, month: int = None) -> dict:
     )
     emp_map = {e.name: e for e in emps}
 
+    bonuses = _production_bonus_map(emp_ids, year, month)
+
     rows = []
     for s in summaries:
         e = emp_map.get(s.employee, {})
+        # The bonus is the figure HR entered on the summary row, PLUS any
+        # Production Bonus Additional Salary added directly in HRMS. Rows
+        # this app created from the summary are excluded, so the same money
+        # is never counted twice.
+        bonus = float(s.bonus_amount or 0) + bonuses.get(s.employee, 0.0)
         result = compute_salary(
             basic=e.get("kg_basic") or 0,
             hra=e.get("kg_hra") or 0,
             con=e.get("kg_conveyance") or 0,
             med=e.get("kg_medical") or 0,
             other=e.get("kg_other") or 0,
-            pd=s.pd or 0,
-            wo=s.wo or 0,
-            ph=s.ph or 0,
-            days_in_month=days_in_month,
-            incentive=0,
+            pay_days=s.pay_days or 0,
+            days_in_month=s.days_in_month or 30,
+            incentive=bonus,
             overtime=s.ot_amount or 0,
             pf_applicable=bool(e.get("pf_applicable")),
             esi_applicable=bool(e.get("esi_applicable")),
+            lwf=lwf,
         )
         result["employee"] = s.employee
         result["employee_name"] = s.employee_name
@@ -275,6 +299,7 @@ def preview_payroll(year: int = None, month: int = None) -> dict:
         result["total_hours"] = s.total_hours
         result["ot_hours"] = s.ot_hours
         result["anomaly_count"] = s.anomaly_count or 0
+        result["stale"] = _is_stale(s)
         rows.append(result)
 
     totals = {
@@ -282,12 +307,56 @@ def preview_payroll(year: int = None, month: int = None) -> dict:
         "total_deduction": sum(r["total_deduction"] for r in rows),
         "net": sum(r["net"] for r in rows),
         "ot_amount": sum(r["overtime"] for r in rows),
+        "bonus": sum(r["incentive"] for r in rows),
         "pf": sum(r["pf"] for r in rows),
         "esi": sum(r["esi"] for r in rows),
+        "lwf": sum(r["lwf"] for r in rows),
         "employees": len(rows),
+        "stale_rows": sum(1 for r in rows if r["stale"]),
     }
 
-    return {"rows": rows, "totals": totals, "days_in_month": days_in_month}
+    return {"rows": rows, "totals": totals, "lwf_month": lwf}
+
+
+def _production_bonus_map(employees, year: int, month: int) -> dict:
+    """{employee: bonus amount} from HAND-ENTERED Production Bonus rows.
+
+    Only rows added directly in HRMS count here. The rows this app creates
+    from the summary's `bonus_amount` are excluded, because that amount is
+    already on the summary row and would otherwise be counted twice.
+
+    The Production Bonus is a discretionary figure HR enters. When it is
+    entered inside the console it must show up in the preview, otherwise the
+    preview contradicts the number that was just keyed in.
+    """
+    if not employees:
+        return {}
+    if not frappe.db.exists("Salary Component", "Production Bonus"):
+        return {}
+    from datetime import date
+    start = date(year, month, 1)
+    end = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+    rows = frappe.get_all(
+        "Additional Salary",
+        filters=[
+            ["employee", "in", list(employees)],
+            ["salary_component", "=", "Production Bonus"],
+            ["docstatus", "=", 1],
+            ["payroll_date", "between", [start, frappe.utils.add_days(end, -1)]],
+            ["ref_doctype", "!=", "KG Monthly Attendance Summary"],
+        ],
+        fields=["employee", "amount"],
+    )
+    out = {}
+    for r in rows:
+        out[r["employee"]] = out.get(r["employee"], 0.0) + float(r["amount"] or 0)
+    return out
+
+
+def _is_stale(summary) -> bool:
+    """True when the shift table no longer matches the summary's hours."""
+    from kreativ_attendance.attendance.salary_slip_override import _stale_hours
+    return _stale_hours(summary) is not None
 
 
 @frappe.whitelist()

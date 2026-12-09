@@ -17,7 +17,7 @@ issued June 2026 salary slips and wage register):
     esi           = CEIL(esi_wage * 0.75%)                     -- statutory: rounds UP
 
     pt            = 200 if gross >= 12000 else 0               (Gujarat slab)
-    lwf           = 6
+    lwf           = 6 in the LWF months (June, December), else 0
 
     total_ded     = pf + esi + pt + it + advance + loan + lwf
     net           = gross - total_ded
@@ -52,6 +52,31 @@ ESI_RATE = 0.0075
 PT_THRESHOLD = 12000.0
 PT_AMOUNT = 200.0
 LWF_AMOUNT = 6.0
+DEFAULT_LWF_MONTHS = "6,12"
+
+
+def lwf_applies(month, lwf_months=DEFAULT_LWF_MONTHS) -> bool:
+    """True when the Labour Welfare Fund deduction applies in `month`.
+
+    Gujarat's LWF is a half-yearly deduction (June and December). The
+    `lwf_months` setting is a comma-separated list of month numbers, e.g.
+    "6,12". An empty list disables the deduction entirely.
+
+    Kept here, in the pure module, so the Salary Component formula, the
+    preview and the tests all agree on WHEN the deduction happens.
+    """
+    wanted = set()
+    for part in str(lwf_months or "").replace(" ", "").split(","):
+        if part.isdigit():
+            wanted.add(int(part))
+    return int(month) in wanted
+
+
+def lwf_for_month(month, lwf_months=DEFAULT_LWF_MONTHS, amount=LWF_AMOUNT) -> float:
+    """The LWF deduction to apply in `month` — 0 outside the configured months."""
+    if not lwf_applies(month, lwf_months):
+        return 0.0
+    return float(amount or 0)
 
 
 def _round(value):
@@ -105,9 +130,19 @@ def compute_salary(
     incentive=0, overtime=0,
     pf_applicable=False, esi_applicable=False,
     it=0, advance=0, loan=0, lwf=LWF_AMOUNT,
+    pay_days=None,
 ):
-    """Full salary computation. Returns a dict of every intermediate figure."""
-    pay_days = compute_pay_days(pd, wo, ph)
+    """Full salary computation. Returns a dict of every intermediate figure.
+
+    `pay_days` overrides the PD + WO + PH calculation. The preview and the
+    real Salary Slip must use the SAME number, and that number lives on the
+    Monthly Attendance Summary row — so the preview passes the stored value
+    rather than recomputing it and drifting.
+    """
+    if pay_days is None:
+        pay_days = compute_pay_days(pd, wo, ph)
+    else:
+        pay_days = float(pay_days or 0)
 
     basic_p = prorate(basic, days_in_month, pay_days)
     hra_p = prorate(hra, days_in_month, pay_days)

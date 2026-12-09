@@ -41,18 +41,22 @@ def snapshot_verifications(employees, start, end) -> dict:
 
     Returns {(employee, shift_date, worked_seconds): {...}} — keyed on the
     duration so a changed shift does not inherit an old verification.
+
+    `employees` may be None to snapshot every employee in the period.
     """
-    if not employees:
+    filters = [
+        ["shift_date", ">=", start],
+        ["shift_date", "<", end],
+        ["long_session_verified", "=", 1],
+    ]
+    if employees:
+        filters.append(["employee", "in", list(employees)])
+    if not filters:
         return {}
 
     rows = frappe.get_all(
         SHIFT_DOCTYPE,
-        filters=[
-            ["employee", "in", list(employees)],
-            ["shift_date", ">=", start],
-            ["shift_date", "<", end],
-            ["long_session_verified", "=", 1],
-        ],
+        filters=filters,
         fields=["employee", "shift_date", "worked_seconds",
                 "verification_note", "verified_by", "verified_at"],
     )

@@ -19,6 +19,14 @@
     "long_session_hours",
     "block_on_long_sessions",
     "block_on_break_punches",
+    "open_shift_grace_hours",
+    "deduction_section",
+    "absent_deduction_enabled",
+    "absent_days_per_deduction",
+    "column_break_deduction",
+    "lwf_applicable",
+    "lwf_amount",
+    "lwf_months",
     "close_section",
     "monthly_auto_close",
     "close_day",
@@ -89,8 +97,9 @@
     {
       "fieldname": "block_on_long_sessions",
       "fieldtype": "Check",
-      "default": "1",
-      "label": "Block Month Close on Long Sessions"
+      "default": "0",
+      "label": "Block Month Close on Long Sessions",
+      "description": "Off by default: a long session is a VISUAL FLAG for the operator, not a blocker. Turn on only if you want a shift over the alert threshold to hold up the month close."
     },
     {
       "fieldname": "block_on_break_punches",
@@ -98,6 +107,59 @@
       "default": "0",
       "label": "Block Month Close on Break Punches",
       "description": "Break In / Break Out punches are not currently used. Leave off unless the devices start recording them."
+    },
+    {
+      "fieldname": "open_shift_grace_hours",
+      "fieldtype": "Float",
+      "default": "36",
+      "precision": "2",
+      "label": "Open Shift Grace (hours)",
+      "description": "An employee who punched IN but has not punched OUT yet is treated as still at work for this many hours. Only after the grace expires does the missing OUT punch become a blocking issue. Set to 0 to treat every open shift as blocking."
+    },
+    {
+      "fieldname": "deduction_section",
+      "fieldtype": "Section Break",
+      "label": "Pay Day Deductions"
+    },
+    {
+      "fieldname": "absent_deduction_enabled",
+      "fieldtype": "Check",
+      "default": "0",
+      "label": "Deduct a Paid Weekly Off for Absences",
+      "description": "When on, one PAID weekly off is removed from Pay Days for every N absent days (N below). A month with no absences is unaffected."
+    },
+    {
+      "fieldname": "absent_days_per_deduction",
+      "fieldtype": "Int",
+      "default": "2",
+      "label": "Absent Days per Deducted Weekly Off",
+      "description": "For every N absent days, 1 paid weekly off is deducted. 2 means 2 absent days = 1 weekly off deducted, 4 absent days = 2 weekly offs deducted (capped at the number of weekly offs in the month)."
+    },
+    {
+      "fieldname": "column_break_deduction",
+      "fieldtype": "Column Break"
+    },
+    {
+      "fieldname": "lwf_applicable",
+      "fieldtype": "Check",
+      "default": "1",
+      "label": "LWF Applicable",
+      "description": "Labour Welfare Fund deduction. Gujarat levies it half-yearly."
+    },
+    {
+      "fieldname": "lwf_amount",
+      "fieldtype": "Currency",
+      "default": "6",
+      "precision": "2",
+      "label": "LWF Amount per Employee",
+      "description": "Deducted only in the months listed below."
+    },
+    {
+      "fieldname": "lwf_months",
+      "fieldtype": "Data",
+      "default": "6,12",
+      "label": "LWF Months",
+      "description": "Comma-separated month numbers, e.g. 6,12 for June and December. No deduction in any other month."
     },
     {
       "fieldname": "close_section",

@@ -30,10 +30,11 @@ Configuration (site_config.json, all optional):
     kreativ_block_on_long_sessions   0/1,   default 1
     kreativ_block_on_break_punches   0/1,   default 1
 """
-from datetime import date
+from datetime import date, timedelta
 
 import frappe
 from frappe import _
+from frappe.utils import now_datetime
 
 # Blocking anomaly reasons. previous_month_carryover is informational only —
 # the old script printed it as a note and continued.
@@ -41,6 +42,20 @@ BLOCKING_STATUSES = ("Anomaly", "Missing Check-Out")
 INFORMATIONAL_REASONS = ("previous_month_carryover",)
 
 DEFAULT_LONG_SESSION_HOURS = 13.0
+
+# An OPEN shift — the employee punched IN and has not punched OUT yet — is only
+# a REAL missing check-out once the shift must have ended.
+#
+# This floor runs 24-hour sessions and night shifts that cross midnight, so a
+# shift can legitimately still be running many hours after the IN punch. The
+# grace window is how long an open shift is treated as "still at work" before
+# it becomes a blocking missing check-out.
+#
+# Without it, every employee who was still on the floor on the day the console
+# was opened produced a red anomaly and held up the month close for a
+# non-reason. In December 2026 that was 26 of the 31 anomalies — all of them
+# punches from that morning.
+DEFAULT_OPEN_SHIFT_GRACE_HOURS = 36.0
 
 DOCTYPE = "KG Employee Attendance Shift"
 
@@ -84,13 +99,16 @@ def get_month_issues(year: int, month: int, employee: str = None) -> dict:
         "KG Employee Attendance Shift",
         filters=base_filters + [["status", "in", list(BLOCKING_STATUSES)]],
         fields=["name", "employee", "employee_name", "shift_date",
-                "status", "anomaly_reason"],
+                "status", "anomaly_reason", "check_in", "check_out"],
         order_by="employee, shift_date",
     )
     anomalies = [
         a for a in anomalies
         if (a.get("anomaly_reason") or "") not in INFORMATIONAL_REASONS
     ]
+
+    # An open shift that may still be running is information, not a blocker.
+    open_shifts, anomalies = _split_open_shifts(anomalies)
 
     # --- 2. Long sessions (the old script's yellow >13h rows) ---
     threshold = long_session_seconds()
@@ -154,13 +172,55 @@ def get_month_issues(year: int, month: int, employee: str = None) -> dict:
     return {
         "period": f"{year}-{month:02d}",
         "anomalies": anomalies,
+        "open_shifts": open_shifts,
         "long_sessions": long_sessions,
         "break_punches": break_punches,
         "missing_standard_hours": missing_standard_hours,
         "missing_holiday_list": missing_holiday_list,
         "long_session_threshold_hours": threshold / 3600.0,
+        "open_shift_grace_hours": float(
+            kg_settings.get("open_shift_grace_hours", DEFAULT_OPEN_SHIFT_GRACE_HOURS) or 0
+        ),
         "blocking": blocking,
     }
+
+
+def _split_open_shifts(anomalies: list) -> tuple:
+    """Separate "still at work" open shifts from genuine missing check-outs.
+
+    An open shift (IN punch, no OUT punch) that was punched in less than the
+    grace window ago is a shift that is probably still running. Its hours are
+    not final yet, so it must NOT block payroll — the operator will see it
+    tomorrow, with the OUT punch attached.
+
+    Everything else is a real missing check-out: the shift ended, the OUT
+    punch never arrived, and the hours for that day are missing from the
+    payroll. Those stay blocking.
+
+    Returns (open_shifts, blocking_anomalies).
+    """
+    from kreativ_attendance.attendance import settings as kg_settings
+    grace_hours = float(
+        kg_settings.get("open_shift_grace_hours", DEFAULT_OPEN_SHIFT_GRACE_HOURS) or 0
+    )
+    now = now_datetime()
+    cutoff = now - timedelta(hours=grace_hours)
+
+    open_shifts = []
+    blocking = []
+    for a in anomalies:
+        check_in = a.get("check_in")
+        reason = (a.get("anomaly_reason") or "").lower()
+        is_open = (
+            a.get("status") == "Missing Check-Out" or reason == "missing_checkout"
+        ) and bool(check_in) and not a.get("check_out")
+
+        if is_open and check_in >= cutoff:
+            a["in_progress"] = True
+            open_shifts.append(a)
+        else:
+            blocking.append(a)
+    return open_shifts, blocking
 
 
 def format_issues(issues: dict) -> str:
@@ -177,6 +237,13 @@ def format_issues(issues: dict) -> str:
             )
         if len(issues["anomalies"]) > 30:
             lines.append(f"  ... and {len(issues['anomalies']) - 30} more")
+
+    if issues.get("open_shifts"):
+        lines.append(
+            f"Shifts still open ({len(issues['open_shifts'])}): the employee "
+            f"punched IN and has not punched OUT yet. Not blocking — the hours "
+            f"are not final until the OUT punch arrives."
+        )
 
     if issues["long_sessions"]:
         t = issues.get("long_session_threshold_hours", DEFAULT_LONG_SESSION_HOURS)

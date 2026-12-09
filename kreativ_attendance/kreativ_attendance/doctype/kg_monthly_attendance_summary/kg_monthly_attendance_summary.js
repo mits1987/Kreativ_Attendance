@@ -132,7 +132,7 @@ function add_actions(frm) {
 		});
 	});
 
-	frm.add_custom_button(__('Month Console'), () => frappe.set_route('attendance-dashboard'));
+	frm.add_custom_button(__('Attendance Dashboard'), () => frappe.set_route('attendance-dashboard'));
 }
 
 function fmt(v) {

@@ -14,7 +14,7 @@ Resolution order for an employee's list, matching HRMS:
     Employee.holiday_list -> Company.default_holiday_list
 """
 import calendar
-from datetime import date
+from datetime import date, timedelta
 
 import frappe
 
@@ -78,24 +78,95 @@ def calendar_for_list(holiday_list: str, year: int, month: int) -> dict:
 
 
 def calendar_for_employee(employee: str, year: int, month: int) -> dict:
-    """Return the WD/WO/PH breakdown for one employee-month.
+    """The WD/WO/PH breakdown for one employee-month.
 
-    Results are cached per (holiday_list, year, month) for the duration of the
-    request, because a monthly close resolves this once per employee and most
-    employees share a list.
+    The calendar is cached per (holiday_list, year, month) because most
+    employees share a list and a monthly close resolves this once per
+    employee.
+
+    TENURE: the calendar is then trimmed to the days the employee was actually
+    employed. An employee who joined on the 21st of a 30-day month cannot be
+    absent on the 1st to the 20th — those days are not working days for them.
+    Without this, a mid-month joiner is charged a full month of absences and
+    loses their weekly offs to the absent-deduction rule.
     """
     hl = resolve_holiday_list(employee)
     cache_key = f"kg_cal::{hl}::{year}::{month}"
     cached = frappe.local.cache.get(cache_key) if hasattr(frappe.local, "cache") else None
     if cached:
-        return dict(cached)
+        base = dict(cached)
+    else:
+        base = calendar_for_list(hl, year, month)
+        try:
+            frappe.local.cache[cache_key] = dict(base)
+        except Exception:
+            pass
+    return trim_to_tenure(base, employee, year, month)
 
-    result = calendar_for_list(hl, year, month)
-    try:
-        frappe.local.cache[cache_key] = dict(result)
-    except Exception:
-        pass
-    return result
+
+def trim_to_tenure(cal: dict, employee: str, year: int, month: int) -> dict:
+    """Cut WD / WO / PH down to the employee's days of employment.
+
+    The Employee record carries `date_of_joining` and `relieving_date`. Days
+    before the joining date and after the relieving date are not working days
+    for that person — they are neither present, nor absent, nor a weekly off.
+
+    Stock HRMS does the same thing in `_get_days_outside_period`: it subtracts
+    the days before the joining date and after the relieving date from
+    `total_working_days`. This is that rule, applied to the KG calendar.
+
+    WO and PH are both trimmed, because a person who joined on the 25th was
+    not here for the six Diwali holidays earlier in the month, and must not be
+    paid for them. WD is recomputed from the days that are left.
+    """
+    start, end = period_bounds(year, month)
+    emp = frappe.db.get_value(
+        "Employee", employee, ["date_of_joining", "relieving_date"], as_dict=True
+    )
+    if not emp:
+        return cal
+
+    joining = frappe.utils.getdate(emp.date_of_joining) if emp.date_of_joining else None
+    relieving = frappe.utils.getdate(emp.relieving_date) if emp.relieving_date else None
+
+    # The employee was not here at all during this month.
+    if joining and joining >= end:
+        return {**cal, "wd": 0.0, "wo": 0.0, "ph": 0.0, "outside_tenure": True}
+    if relieving and relieving < start:
+        return {**cal, "wd": 0.0, "wo": 0.0, "ph": 0.0, "outside_tenure": True}
+
+    lo = max(start, joining) if joining else start
+    hi = min(end, relieving + timedelta(days=1)) if relieving else end
+    if lo == start and hi == end:
+        return cal
+
+    hl = cal.get("holiday_list")
+    rows = []
+    if hl:
+        rows = frappe.get_all(
+            "Holiday",
+            filters=[
+                ["parent", "=", hl],
+                ["parenttype", "=", "Holiday List"],
+                ["holiday_date", ">=", lo],
+                ["holiday_date", "<", hi],
+            ],
+            fields=["holiday_date", "weekly_off"],
+        )
+    wo = sum(1 for r in rows if r.get("weekly_off"))
+    ph = len(rows) - wo
+    dim = (hi - lo).days
+
+    return {
+        "days_in_month": cal.get("days_in_month", dim),
+        "wd": float(dim - wo - ph),
+        "wo": float(wo),
+        "ph": float(ph),
+        "holiday_list": hl,
+        "tenure_start": lo,
+        "tenure_end": hi - timedelta(days=1),
+        "outside_tenure": False,
+    }
 
 
 def employees_without_holiday_list(employees) -> list:

@@ -33,7 +33,13 @@
     "manual_correction",
     "section_break_lock",
     "locked",
-    "lock_period"
+    "lock_period",
+    "section_break_verification",
+    "column_break_verification",
+    "long_session_verified",
+    "verification_note",
+    "verified_by",
+    "verified_at"
   ],
   "fields": [
     {
@@ -227,6 +233,42 @@
       "read_only": 1,
       "in_list_view": 0,
       "in_standard_filter": 0
+    },
+    {
+      "fieldname": "section_break_verification",
+      "fieldtype": "Section Break",
+      "label": "Long Session Check",
+      "collapsible": 1
+    },
+    {
+      "fieldname": "column_break_verification",
+      "fieldtype": "Column Break"
+    },
+    {
+      "default": "0",
+      "fieldname": "long_session_verified",
+      "fieldtype": "Check",
+      "label": "Long Session Checked",
+      "description": "Tick when you have looked at this shift and confirmed the hours are genuine. It stays ticked even if the punches change, as long as the duration does not change."
+    },
+    {
+      "fieldname": "verification_note",
+      "fieldtype": "Small Text",
+      "label": "Checked Because",
+      "description": "Why these hours are genuine, e.g. cylinder run, machine could not be stopped."
+    },
+    {
+      "fieldname": "verified_by",
+      "fieldtype": "Link",
+      "options": "User",
+      "label": "Checked By",
+      "read_only": 1
+    },
+    {
+      "fieldname": "verified_at",
+      "fieldtype": "Datetime",
+      "label": "Checked On",
+      "read_only": 1
     }
   ],
   "color": "#29CD41",

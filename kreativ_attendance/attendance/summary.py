@@ -4,11 +4,25 @@ This is the bridge between the daily layer (pairing, which exists to catch bad
 punches) and payroll (which needs only PD, WO, PH and the overtime figure).
 
     total_hours    = sum of worked_seconds over Paired/Manual shifts in the month
+    capped_hours   = the same shifts, each capped at standard_hours (reference only)
     standard_hours = Employee.working_hours, else the settings default
     WD/WO/PH       = from the Holiday List (calendar_util)
     PD             = min(WD, total_hours / standard_hours), to nearest 0.5
     ot_hours       = max(0, total_hours - WD * standard_hours)
     ot_amount      = ot_hours * (rate_of_wages / (WD * standard_hours))
+
+PD and overtime both come from the RAW worked hours, and PD is capped at WD.
+That keeps the rule self-consistent: PD == WD means the month was fully
+attended, so the only thing left to pay for is the overtime; PD < WD means
+days were missed, and a missed day is never also an overtime day.
+
+`capped_hours` is stored for reference only. It shows how much of the month's
+time sits above one standard day per shift — a big gap between total_hours
+and capped_hours is the fingerprint of a missed middle punch.
+
+    pay_days       = PD + effective_WO + PH
+    effective_WO   = WO - min(absent_days // ratio, WO)
+                     (the absent-deduction rule; ratio from KG Attendance Settings)
 
 Rows in status Reviewed or Locked are never overwritten — a rebuild only
 touches Draft rows, so a manual correction survives the next recalculation.
@@ -54,13 +68,20 @@ def get_rate_of_wages(employee: str, on_date) -> float:
     Rate of Wages = Basic + HRA + Conveyance + Medical + Other
                   = column R of the approved salary sheet.
 
-    Resolution order:
-      1. Salary Structure Assignment `base` on or before `on_date`.
-         setup_payroll_structure.py defines base as exactly this sum, so this
-         is the authoritative source once assignments exist.
-      2. The Employee kg_* component fields, summed.
-         Used before any assignment has been created, so a reconciliation run
-         still produces a sensible overtime figure.
+    SINGLE SOURCE OF TRUTH: the Employee `kg_*` component fields.
+
+    An earlier version preferred the Salary Structure Assignment `base` and
+    only fell back to `kg_*`. That was a trap: the assignments ship as Draft,
+    so the `docstatus = 1` filter meant the SSA branch NEVER fired, and the
+    moment HR submitted them the overtime rate would silently switch to a
+    `base` value nobody had reviewed — for one employee (HR-EMP-89) it already
+    disagreed with `kg_*` by 1,200.
+
+    The assignment `base` is now kept in sync with `kg_*` by
+    hooks.on_salary_structure_assignment_validate, so both agree. The SSA is
+    consulted ONLY when the employee has no `kg_*` amounts at all, which keeps
+    a hand-configured assignment usable without letting it override the
+    authoritative figures.
 
     With Overtime Rate Base = "Basic Only", returns kg_basic instead.
     """
@@ -75,6 +96,12 @@ def get_rate_of_wages(employee: str, on_date) -> float:
     if basic_only:
         return float(emp.get("kg_basic") or 0)
 
+    kg_sum = sum(float(emp.get(k) or 0) for k in
+                 ("kg_basic", "kg_hra", "kg_conveyance", "kg_medical", "kg_other"))
+    if kg_sum > 0:
+        return kg_sum
+
+    # No kg_* amounts on the Employee — fall back to a submitted assignment.
     assignment = frappe.get_all(
         "Salary Structure Assignment",
         filters=[
@@ -89,15 +116,16 @@ def get_rate_of_wages(employee: str, on_date) -> float:
     if assignment and float(assignment[0].get("base") or 0) > 0:
         return float(assignment[0]["base"])
 
-    return sum(float(emp.get(k) or 0) for k in
-               ("kg_basic", "kg_hra", "kg_conveyance", "kg_medical", "kg_other"))
+    return 0.0
 
 
 def aggregate_hours(year: int, month: int, employee: str = None) -> dict:
     """Return {employee: {'total_hours', 'capped_hours', 'shift_count', 'anomaly_count'}}.
 
-    total_hours = raw sum (used for OT amount).
-    capped_hours = each shift capped at standard_hours (used for PD calculation).
+    total_hours = raw sum (used for Pay Days AND for OT amount).
+    capped_hours = each shift capped at standard_hours. Reference only: it
+        shows how much time sits above one standard day per shift, which is
+        the fingerprint of a missed middle punch.
     """
     start, end = period_bounds(year, month)
     filters = [["shift_date", ">=", start], ["shift_date", "<", end]]
@@ -168,7 +196,7 @@ def build_month(year: int, month: int, employee: str = None) -> dict:
 
         cal = calendar_for_employee(emp, year, month)
         derived = compute_attendance(
-            total_hours=agg["capped_hours"], standard_hours=std, wd=cal["wd"]
+            total_hours=agg["total_hours"], standard_hours=std, wd=cal["wd"]
         )
         row = get_rate_of_wages(emp, on_date)
 
@@ -197,6 +225,7 @@ def build_month(year: int, month: int, employee: str = None) -> dict:
             "hours_source": source,
             "required_hours": derived["required_hours"],
             "total_hours": agg["total_hours"],
+            "capped_hours": agg["capped_hours"],
             "shift_count": agg["shift_count"],
             "anomaly_count": agg["anomaly_count"],
             "pd": derived["pd"],
@@ -222,14 +251,59 @@ def build_month(year: int, month: int, employee: str = None) -> dict:
             doc.insert(ignore_permissions=True)
             created += 1
 
+    ghosts = _clear_ghost_rows(year, month, set(hours_map))
+
     return {
         "period": period,
         "created": created,
         "updated": updated,
         "preserved": preserved,
         "employees": len(hours_map),
+        "ghost_rows_cleared": ghosts,
         "using_default_standard_hours": sorted(using_default),
     }
+
+
+def _clear_ghost_rows(year: int, month: int, employees_with_shifts: set) -> list:
+    """Zero out summary rows whose employee has no shift rows in the month.
+
+    `build_month` iterates the employees it found in the shift table, so a
+    summary row can outlive the shifts behind it — the employee transferred,
+    was deleted, or their punches were removed. Such a row keeps its old
+    hours and Pay Days, and `KGSalarySlip` trusts it absolutely, so a stale
+    payslip could be built from it.
+
+    Reviewed and Locked rows are never touched: those are deliberate, signed
+    off figures.
+    """
+    ghosts = []
+    rows = frappe.get_all(
+        SUMMARY_DOCTYPE,
+        filters={
+            "period_year": int(year),
+            "period_month": int(month),
+            "status": "Draft",
+        },
+        fields=["name", "employee", "employee_name"],
+    )
+    for r in rows:
+        if r["employee"] in employees_with_shifts:
+            continue
+        doc = frappe.get_doc(SUMMARY_DOCTYPE, r["name"])
+        doc.update({
+            "total_hours": 0.0,
+            "capped_hours": 0.0,
+            "shift_count": 0,
+            "anomaly_count": 0,
+            "pd": 0.0,
+            "ot_hours": 0.0,
+            "ot_amount": 0.0,
+            "required_hours": 0.0,
+        })
+        doc.flags.recompute_pd = True
+        doc.save(ignore_permissions=True)
+        ghosts.append(r["employee"])
+    return ghosts
 
 
 def get_summary(employee: str, year: int, month: int):

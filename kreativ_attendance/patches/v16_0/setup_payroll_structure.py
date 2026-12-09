@@ -35,7 +35,18 @@ which is also what prices overtime.
 """
 import frappe
 
+from kreativ_attendance.attendance.lwf import lwf_condition
+
 STRUCTURE_NAME = "Kreativ Gravures Monthly"
+
+
+def _lwf_months():
+    """The LWF months from KG Attendance Settings, falling back to 6,12."""
+    try:
+        from kreativ_attendance.attendance import settings as kg_settings
+        return kg_settings.lwf_months()
+    except Exception:
+        return "6,12"
 
 # --- Employee custom fields ------------------------------------------------
 EMPLOYEE_FIELDS = [
@@ -91,19 +102,32 @@ EMPLOYEE_FIELDS = [
 # reviewed Monthly Attendance Summary, and equals pay_days / days_in_month.
 # depends_on_payment_days is 0 everywhere because the formulas prorate
 # explicitly; leaving it 1 as well would prorate twice.
+#
+# ROUNDING: the approved salary sheet uses Excel ROUND(), which rounds half
+# AWAY FROM ZERO. Python's builtin round() rounds half to EVEN, so a component
+# landing exactly on .5 came out one rupee different on the slip than it did in
+# the preview. `floor(x + 0.5)` is Excel ROUND() for the non-negative amounts
+# every component here deals with, and it is evaluated identically by the
+# formula sandbox and by payroll_math._round().
 PRORATE = "* payment_days / total_working_days"
+
+
+def excel_round(expr: str) -> str:
+    """Wrap a formula in Excel-style ROUND (half away from zero)."""
+    return f"floor(({expr}) + 0.5)"
+
 
 COMPONENTS = [
     # (name, abbr, type, formula, condition, depends_on_payment_days, extras)
-    ("Basic", "B", "Earning", f"round(kg_basic {PRORATE})", "", 0,
+    ("Basic", "B", "Earning", excel_round(f"kg_basic {PRORATE}"), "", 0,
      {"is_tax_applicable": 1}),
-    ("HRA", "HRA", "Earning", f"round(kg_hra {PRORATE})", "", 0,
+    ("HRA", "HRA", "Earning", excel_round(f"kg_hra {PRORATE}"), "", 0,
      {"is_tax_applicable": 1}),
-    ("Conveyance Allowance", "CA", "Earning", f"round(kg_conveyance {PRORATE})", "", 0,
+    ("Conveyance Allowance", "CA", "Earning", excel_round(f"kg_conveyance {PRORATE}"), "", 0,
      {"is_tax_applicable": 1}),
-    ("Medical Allowance", "MA", "Earning", f"round(kg_medical {PRORATE})", "", 0,
+    ("Medical Allowance", "MA", "Earning", excel_round(f"kg_medical {PRORATE}"), "", 0,
      {"is_tax_applicable": 1}),
-    ("Other Allowance", "OA", "Earning", f"round(kg_other {PRORATE})", "", 0,
+    ("Other Allowance", "OA", "Earning", excel_round(f"kg_other {PRORATE}"), "", 0,
      {"is_tax_applicable": 1}),
     # Overtime and Production Bonus arrive as Additional Salary amounts and are
     # already period-correct. They must NOT be prorated again.
@@ -118,7 +142,7 @@ COMPONENTS = [
     # Verified against the issued June slips for both PF employees:
     #   KR016  9772 -> 1173      KR052  17610 -> capped 15000 -> 1800
     ("PF", "PF", "Deduction",
-     "round(min((B + CA + MA + OA), 15000) * 0.12)", "pf_applicable", 0, {}),
+     excel_round("min((B + CA + MA + OA), 15000) * 0.12"), "pf_applicable", 0, {}),
 
     # ESI = 0.75% of Basic, rounded UP (statutory). The `+ 0.4999` is a ceiling
     # that avoids needing math.ceil inside the formula sandbox.
@@ -132,7 +156,17 @@ COMPONENTS = [
     ("PT", "PT", "Deduction", "200",
      "(B + HRA + CA + MA + OA + OT + PB) >= 12000", 0, {}),
 
-    ("LWF", "LWF", "Deduction", "6", "", 0, {}),
+    # LWF is a HALF-YEARLY deduction in Gujarat: June and December only.
+    # The formula used to be the bare constant "6", so the Rs 6 was taken out
+    # EVERY month — twelve times a year instead of twice. The month test
+    # below reads the slip's own start date, which is the month being paid.
+    #
+    # `getdate(start_date).month` (not `month(getdate(start_date))`) — the
+    # payroll formula sandbox exposes getdate but not a bare `month()`.
+    # The months come from KG Attendance Settings, so changing the setting
+    # and re-running this patch moves the deduction.
+    ("LWF", "LWF", "Deduction", "6",
+     lwf_condition(_lwf_months()), 0, {}),
 ]
 
 EARNINGS = [c for c in COMPONENTS if c[2] == "Earning"]

@@ -39,6 +39,7 @@ def month_status(year: int = None, month: int = None) -> dict:
 
     counts = _summary_counts(year, month)
     shift_count = frappe.db.count(SHIFT_DOCTYPE, _period_filter(year, month))
+    bonus = _bonus_totals(year, month)
 
     # --- What should the operator do next? -------------------------------
     # A single explicit instruction beats four cards the reader has to
@@ -48,7 +49,7 @@ def month_status(year: int = None, month: int = None) -> dict:
         hint = _("No shifts have been built yet for this month.")
     elif issues.get("blocking"):
         step, action, label = 2, "fix_issues", _("Fix {0} blocking issue(s)").format(
-            len(issues.get("anomalies", [])) + len(issues.get("long_sessions", []))
+            len(issues.get("anomalies", []))
         )
         hint = _("Payroll is blocked until every punch is corrected. "
                  "Each issue below has a Fix button.")
@@ -73,9 +74,16 @@ def month_status(year: int = None, month: int = None) -> dict:
         "days_in_month": days_in_month(year, month),
         "shadow_mode": 1 if shadow else 0,
         "long_session_hours": float(kg_settings.get("long_session_hours", 13) or 13),
+        # A long session is a VISUAL FLAG, not a blocker. The console shows
+        # them in an "Info" band and the month close runs regardless.
+        "block_on_long_sessions": int(kg_settings.get("block_on_long_sessions", 0) or 0),
         "shift_count": shift_count,
         "summary": counts,
         "issues": issues,
+        # How many people are still at work (IN punch, no OUT punch yet).
+        # Informational — it never blocks the close.
+        "open_shifts": len(issues.get("open_shifts", [])),
+        "bonus": bonus,
         "next": {"step": step, "action": action, "label": label, "hint": hint},
         "last_close": {
             "period": kg_settings.get("last_closed_period") or "",
@@ -104,6 +112,19 @@ def _summary_counts(year, month) -> dict:
         "locked": sum(1 for r in rows if r.status == "Locked"),
         "with_anomalies": sum(1 for r in rows if (r.anomaly_count or 0) > 0),
     }
+
+
+def _bonus_totals(year, month) -> dict:
+    """Total Production Bonus entered for the month, and how many people got one."""
+    row = frappe.db.sql(
+        """SELECT COALESCE(SUM(bonus_amount), 0), COUNT(CASE WHEN bonus_amount > 0 THEN 1 END)
+           FROM `tabKG Monthly Attendance Summary`
+           WHERE period_year = %s AND period_month = %s""",
+        (int(year), int(month)),
+    )
+    total = float(row[0][0] or 0) if row else 0.0
+    count = int(row[0][1] or 0) if row else 0
+    return {"total": total, "count": count}
 
 
 # ---------------------------------------------------------------------------
@@ -150,25 +171,53 @@ def month_issue_rows(year: int = None, month: int = None) -> list:
             "can_verify": 0,
         })
 
+    for a in issues.get("open_shifts", []):
+        rows.append({
+            "kind": "open_shift",
+            # Informational. The employee punched IN and has not punched OUT
+            # yet — they are still at work. The hours are not final, so this
+            # must never hold up the payroll.
+            "severity": "info",
+            "employee": a["employee"],
+            "employee_name": a.get("employee_name") or a["employee"],
+            "date": str(a["shift_date"]),
+            "what": _("Shift still open (no OUT punch yet)"),
+            "detail": _("IN at {0}").format(
+                frappe.utils.format_datetime(a.get("check_in"), "HH:mm")
+            ) if a.get("check_in") else "",
+            "advice": _("The employee is probably still at work. The OUT punch "
+                        "will close it. If they have left, add the missing OUT "
+                        "punch — this does not hold up the payroll."),
+            "shift": a["name"],
+            "month_from": month_from,
+            "month_to": month_to,
+            "verified": 0,
+            "can_verify": 0,
+        })
+
     for s in issues.get("long_sessions", []):
         hours = round(float(s.get("worked_seconds") or 0) / 3600.0, 2) \
             if s.get("worked_seconds") is not None else s.get("worked_hours")
         rows.append({
             "kind": "long_session",
-            "severity": "orange",
+            # Informational. A long session is a flag for the operator, not a
+            # blocker — the month close is not held up by one genuine 13.5h
+            # shift. The severity is "info" so the console renders it in a
+            # separate band from the things that actually stop payroll.
+            "severity": "info",
             "employee": s["employee"],
             "employee_name": s.get("employee_name") or s["employee"],
             "date": str(s["shift_date"]),
             "what": _("Long session: {0} hrs").format(hours),
             "detail": "",
             "advice": _("Usually a missed middle punch that merged two days. "
-                        "If the hours are genuine, Verify it and the month close "
-                        "will stop blocking on it."),
+                        "Look at it if you have time, but it does not hold up "
+                        "the payroll — the hours are paid as worked."),
             "shift": s["name"],
             "month_from": month_from,
             "month_to": month_to,
             "verified": 0,
-            "can_verify": 1,
+            "can_verify": 0,
         })
 
     for emp in issues.get("missing_standard_hours", []):
@@ -195,7 +244,14 @@ def month_issue_rows(year: int = None, month: int = None) -> list:
             "verified": 0, "can_verify": 0,
         })
 
-    rows.sort(key=lambda r: (r["severity"] != "red", r["employee_name"], r["date"]))
+    # Order: blocking problems first, then configuration warnings, then the
+    # informational long-session flags at the bottom.
+    severity_order = {"red": 0, "orange": 1, "info": 2}
+    rows.sort(key=lambda r: (
+        severity_order.get(r.get("severity"), 3),
+        r["employee_name"],
+        r["date"],
+    ))
     return rows
 
 
@@ -313,8 +369,9 @@ def summary_rows(year: int = None, month: int = None) -> list:
 def verified_long_sessions(year: int = None, month: int = None) -> list:
     """Long sessions an operator has accepted as genuine.
 
-    Shown separately from open issues so the decision stays visible and
-    reversible, rather than silently disappearing from the screen.
+    Kept for the record. The console no longer asks anyone to accept a long
+    session — it is a flag, not a gate — but the earlier verifications are
+    still worth showing so the decision stays visible.
     """
     frappe.only_for(ALLOWED_ROLES)
     year, month = int(year), int(month)
@@ -339,91 +396,223 @@ def verified_long_sessions(year: int = None, month: int = None) -> list:
 
 
 # ---------------------------------------------------------------------------
+# Production Bonus
+# ---------------------------------------------------------------------------
+
+@frappe.whitelist()
+def bonus_rows(year: int = None, month: int = None) -> list:
+    """The Production Bonus entered for each employee of the month.
+
+    The bonus lives on the Monthly Attendance Summary row, so it is entered
+    and reviewed in the same place as Pay Days, and it survives a rebuild of
+    the month (the builder never touches it).
+    """
+    frappe.only_for(ALLOWED_ROLES)
+    year, month = int(year), int(month)
+
+    rows = frappe.get_all(
+        SUMMARY_DOCTYPE,
+        filters={"period_year": year, "period_month": month},
+        fields=["name", "employee", "employee_name", "bonus_amount",
+                "bonus_note", "status"],
+        order_by="employee_name",
+    )
+    for r in rows:
+        r["bonus_amount"] = float(r.get("bonus_amount") or 0)
+    return rows
+
+
+@frappe.whitelist()
+def set_bonus(year: int = None, month: int = None, employee: str = None,
+              amount: float = 0, note: str = None) -> dict:
+    """Set (or clear) the Production Bonus for one employee-month.
+
+    Refuses on a Locked row: a locked month is payroll-final and the bonus
+    has already been paid.
+    """
+    frappe.only_for(ALLOWED_ROLES)
+    if not year or not month or not employee:
+        frappe.throw(_("Year, month and employee are required"))
+    year, month = int(year), int(month)
+    amount = float(amount or 0)
+    if amount < 0:
+        frappe.throw(_("The bonus cannot be negative"))
+
+    name = frappe.db.get_value(
+        SUMMARY_DOCTYPE,
+        {"employee": employee, "period_year": year, "period_month": month},
+        ["name", "status", "employee_name"],
+        as_dict=True,
+    )
+    if not name:
+        frappe.throw(
+            _("There is no attendance summary for {0} in {1}-{2}. Build the "
+              "month first.").format(employee, year, month)
+        )
+    if name["status"] == "Locked":
+        frappe.throw(
+            _("The summary for {0} in {1}-{2} is Locked — payroll has already "
+              "been finalised for it, so the bonus can no longer be changed.")
+            .format(name["employee_name"], year, month)
+        )
+
+    doc = frappe.get_doc(SUMMARY_DOCTYPE, name["name"])
+    doc.bonus_amount = amount
+    if note is not None:
+        doc.bonus_note = note
+    doc.save(ignore_permissions=True)
+    frappe.db.commit()
+
+    return {
+        "employee": employee,
+        "employee_name": name["employee_name"],
+        "bonus_amount": amount,
+        "period": f"{year}-{month:02d}",
+    }
+
+
+@frappe.whitelist()
+def clear_bonus(year: int = None, month: int = None, employee: str = None) -> dict:
+    """Remove the Production Bonus for one employee-month."""
+    frappe.only_for(ALLOWED_ROLES)
+    return set_bonus(year=year, month=month, employee=employee, amount=0)
+
+
+# ---------------------------------------------------------------------------
 # Daily check-in view
 # ---------------------------------------------------------------------------
 
 @frappe.whitelist()
 def daily_checkins(date: str = None, employee: str = None) -> dict:
-    """Get all check-in records for a specific date.
-    
+    """The day's attendance for every active employee.
+
     Returns a list of employees with their check-in/out times, hours, and status.
+
+    THREE THINGS THIS GETS RIGHT, WHICH THE OLD VERSION GOT WRONG:
+
+    1. THE EMPLOYEE FILTER searched `Employee.name LIKE %text%` only. The
+       operator types a NAME — "Ramesh" — and the Employee document name is
+       "HR-EMP-107", so the filter matched nothing and the screen came back
+       empty. It now matches the employee's id OR their name.
+    2. A HOLIDAY WAS CALLED "Absent". On a weekly off or a public holiday the
+       employee is not absent, they are off, and calling it "Absent" put a
+       false alarm in front of the operator every single week. The Holiday
+       List is now consulted and the status says Weekly Off / Public Holiday.
+    3. HOURS CAME FROM first-IN to last-OUT. Two separate shifts in one day
+       therefore showed as one very long shift, and a shift that crossed
+       midnight showed as negative. The hours now come from the PAIRED SHIFT
+       rows, which is the same source the monthly Pay Days are built from.
     """
     frappe.only_for(ALLOWED_ROLES)
     if not date:
         frappe.throw(_("Date is required"))
 
-    from kreativ_attendance.attendance.calendar_util import period_bounds
-    
-    # Get all active employees
+    from datetime import datetime
+
+    # --- The employees to show -------------------------------------------
     emp_filters = {"status": "Active"}
     if employee:
-        emp_filters["name"] = ["like", f"%{employee}%"]
-    
-    employees = frappe.get_all("Employee", filters=emp_filters, 
-                               fields=["name", "employee_name", "department", "default_shift", "user_id"])
-    
-    # Get checkins for the date
-    checkins = frappe.get_all("Employee Checkin",
+        term = (employee or "").strip()
+        if term:
+            emp_filters = {
+                "status": "Active",
+                "or_filters": [
+                    ["name", "like", f"%{term}%"],
+                    ["employee_name", "like", f"%{term}%"],
+                ],
+            }
+
+    employees = frappe.get_all(
+        "Employee",
+        filters=emp_filters,
+        fields=["name", "employee_name", "department", "default_shift", "user_id"],
+        order_by="employee_name",
+    )
+
+    # --- The day's shifts (paired) ---------------------------------------
+    shifts = frappe.get_all(
+        SHIFT_DOCTYPE,
+        filters=[
+            ["shift_date", "=", date],
+            ["status", "in", ["Paired", "Manual"]],
+        ],
+        fields=["employee", "shift_date", "check_in", "check_out", "worked_seconds",
+                "worked_hours", "status"],
+        order_by="employee, check_in",
+    )
+    shifts_by_emp = {}
+    for s in shifts:
+        d = shifts_by_emp.setdefault(s.employee, {
+            "seconds": 0.0, "in": None, "out": None, "sessions": 0,
+        })
+        d["seconds"] += float(s.worked_seconds or 0)
+        d["sessions"] += 1
+        if s.check_in and (not d["in"] or s.check_in < d["in"]):
+            d["in"] = s.check_in
+        if s.check_out and (not d["out"] or s.check_out > d["out"]):
+            d["out"] = s.check_out
+
+    # --- The day's raw punches (for people with no paired shift) ---------
+    checkins = frappe.get_all(
+        "Employee Checkin",
         filters=[
             ["time", ">=", f"{date} 00:00:00"],
             ["time", "<=", f"{date} 23:59:59"],
         ],
         fields=["employee", "time", "log_type", "device_id", "name"],
-        order_by="employee, time"
+        order_by="employee, time",
     )
-    
-    # Group checkins by employee
     checkins_by_emp = {}
     for c in checkins:
-        if c.employee not in checkins_by_emp:
-            checkins_by_emp[c.employee] = []
-        checkins_by_emp[c.employee].append(c)
-    
-    # Build rows
+        checkins_by_emp.setdefault(c.employee, []).append(c)
+
+    # --- Holiday List lookup for the day ---------------------------------
+    holidays = _holiday_status_map(employees, date)
+
     rows = []
-    stats = {"total_employees": 0, "checked_in": 0, "not_checked_in": 0, "missing_checkout": 0}
-    
+    stats = {"total_employees": 0, "checked_in": 0, "not_checked_in": 0,
+             "missing_checkout": 0, "on_holiday": 0}
+
     for emp in employees:
         emp_checkins = checkins_by_emp.get(emp.name, [])
-        
-        # Find first IN and last OUT
+        shift = shifts_by_emp.get(emp.name)
+        holiday = holidays.get(emp.name)
+
         in_punches = [c for c in emp_checkins if c.log_type == "IN"]
         out_punches = [c for c in emp_checkins if c.log_type == "OUT"]
-        
-        check_in = in_punches[0]["time"] if in_punches else None
-        check_out = out_punches[-1]["time"] if out_punches else None
-        
-        # Calculate hours
+
+        check_in = shift["in"] if shift else (in_punches[0]["time"] if in_punches else None)
+        check_out = shift["out"] if shift else (out_punches[-1]["time"] if out_punches else None)
+
+        # Hours come from the paired shift, summed over every session that day.
         work_hours = "—"
-        if check_in and check_out and check_out > check_in:
-            from datetime import datetime
-            dt_in = datetime.fromisoformat(str(check_in).replace("Z", "+00:00"))
-            dt_out = datetime.fromisoformat(str(check_out).replace("Z", "+00:00"))
-            diff = dt_out - dt_in
-            total_seconds = int(diff.total_seconds())
+        if shift and shift["seconds"] > 0:
+            total_seconds = int(shift["seconds"])
             h = total_seconds // 3600
             m = (total_seconds % 3600) // 60
             work_hours = f"{h:02d}:{m:02d}"
-        elif check_in and check_out and check_out <= check_in:
-            # OUT belongs to previous shift — only IN for today
-            check_out = None
-        
-        # Determine status
-        if check_in and check_out:
+
+        # --- Status ------------------------------------------------------
+        if shift and shift["seconds"] > 0:
             status = "Present"
             stats["checked_in"] += 1
         elif check_in and not check_out:
             status = "Missing Check-out"
             stats["missing_checkout"] += 1
+        elif holiday:
+            status = holiday
+            stats["on_holiday"] += 1
+        elif check_in:
+            status = "Present"
+            stats["checked_in"] += 1
         else:
             status = "Absent"
             stats["not_checked_in"] += 1
-        
+
         stats["total_employees"] += 1
-        
-        # Get device info
-        devices = list(set(c.device_id for c in emp_checkins if c.device_id))
-        
+
+        devices = sorted({c.device_id for c in emp_checkins if c.device_id})
+
         rows.append({
             "employee": emp.name,
             "employee_name": emp.employee_name,
@@ -432,8 +621,43 @@ def daily_checkins(date: str = None, employee: str = None) -> dict:
             "check_in": check_in,
             "check_out": check_out,
             "work_hours": work_hours,
+            "sessions": shift["sessions"] if shift else 0,
             "status": status,
             "device": ", ".join(devices),
         })
-    
+
     return {"rows": rows, "stats": stats}
+
+
+def _holiday_status_map(employees, date) -> dict:
+    """{employee: "Weekly Off" | "Public Holiday"} for the people who are off.
+
+    Each employee's own Holiday List decides: two people on different lists
+    can be on very different calendars, and one person's weekly off is
+    another person's working day.
+    """
+    from kreativ_attendance.attendance.calendar_util import resolve_holiday_list
+
+    lists = {}
+    for emp in employees:
+        hl = resolve_holiday_list(emp.name)
+        if hl:
+            lists.setdefault(hl, []).append(emp.name)
+
+    out = {}
+    for hl, emps in lists.items():
+        rows = frappe.get_all(
+            "Holiday",
+            filters=[
+                ["parent", "=", hl],
+                ["parenttype", "=", "Holiday List"],
+                ["holiday_date", "=", date],
+            ],
+            fields=["weekly_off"],
+        )
+        if not rows:
+            continue
+        label = _("Weekly Off") if rows[0].get("weekly_off") else _("Public Holiday")
+        for emp in emps:
+            out[emp] = label
+    return out

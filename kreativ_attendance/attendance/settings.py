@@ -16,6 +16,7 @@ _CONF_OVERRIDES = {
     "long_session_hours": "kreativ_long_session_hours",
     "block_on_long_sessions": "kreativ_block_on_long_sessions",
     "block_on_break_punches": "kreativ_block_on_break_punches",
+    "open_shift_grace_hours": "kreativ_open_shift_grace_hours",
     "monthly_auto_close": "kreativ_monthly_auto_close",
     "auto_create_payroll": "kreativ_auto_create_payroll",
     "auto_submit_payroll": "kreativ_auto_submit_payroll",
@@ -27,8 +28,20 @@ _DEFAULTS = {
     "default_standard_hours": 8.0,
     "ot_rate_base": "Rate of Wages",
     "long_session_hours": 13.0,
-    "block_on_long_sessions": 1,
+    # A long session is a VISUAL FLAG for the operator, not a blocker. When
+    # this was on, a single genuine 13.5h shift held up the whole month close
+    # with no way to dismiss it from the UI.
+    "block_on_long_sessions": 0,
     "block_on_break_punches": 0,
+    # How long an open shift (IN punch, no OUT punch) is treated as "still at
+    # work" before it becomes a blocking missing check-out. 36h covers the
+    # 24-hour sessions this floor runs.
+    "open_shift_grace_hours": 36.0,
+    "absent_deduction_enabled": 0,
+    "absent_days_per_deduction": 2,
+    "lwf_applicable": 1,
+    "lwf_amount": 6.0,
+    "lwf_months": "6,12",
     "monthly_auto_close": 1,
     "close_day": 2,
     "close_hour": 10,
@@ -84,6 +97,16 @@ def absent_deduction_enabled() -> bool:
 def absent_deduction_ratio() -> int:
     """For every N absent days, deduct 1 WO from pay_days. 0 = disabled."""
     return int(get("absent_days_per_deduction", 0) or 0)
+
+
+def lwf_amount() -> float:
+    """The LWF deduction per employee, in the LWF months."""
+    return float(get("lwf_amount", 6) or 0)
+
+
+def lwf_months() -> str:
+    """Comma-separated month numbers in which LWF is deducted, e.g. "6,12"."""
+    return str(get("lwf_months", "6,12") or "")
 
 
 def set_state(period: str, status: str):

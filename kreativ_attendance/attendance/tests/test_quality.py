@@ -49,6 +49,68 @@ class TestQuality(unittest.TestCase):
             assert key in issues
         assert issues["period"] == "2026-06"
 
+    def test_open_shift_in_progress_is_not_blocking(self):
+        """An employee who punched IN and has not punched OUT yet is still at
+        work. That must be information, never a blocker.
+
+        Before this rule, every person still on the floor on the day the
+        console was opened produced a red anomaly and held up the month close.
+        """
+        from datetime import datetime, timedelta
+        from unittest.mock import patch
+        from kreativ_attendance.attendance.quality import _split_open_shifts
+
+        now = datetime(2026, 12, 9, 14, 0, 0)
+        fresh = {
+            "name": "S1", "employee": "HR-1", "employee_name": "Still Working",
+            "shift_date": "2026-12-09", "status": "Missing Check-Out",
+            "anomaly_reason": "missing_checkout",
+            "check_in": now - timedelta(hours=5), "check_out": None,
+        }
+        stale = {
+            "name": "S2", "employee": "HR-2", "employee_name": "Forgot To Punch Out",
+            "shift_date": "2026-12-03", "status": "Missing Check-Out",
+            "anomaly_reason": "missing_checkout",
+            "check_in": now - timedelta(days=6), "check_out": None,
+        }
+        orphan_out = {
+            "name": "S3", "employee": "HR-3", "employee_name": "Orphan Out",
+            "shift_date": "2026-12-08", "status": "Anomaly",
+            "anomaly_reason": "missing_checkout",
+            "check_in": None, "check_out": now - timedelta(days=1),
+        }
+
+        with patch("kreativ_attendance.attendance.quality.now_datetime", return_value=now):
+            with patch(
+                "kreativ_attendance.attendance.settings.get",
+                return_value=36.0,
+            ):
+                open_shifts, blocking = _split_open_shifts([fresh, stale, orphan_out])
+
+        assert [s["name"] for s in open_shifts] == ["S1"]
+        assert sorted(b["name"] for b in blocking) == ["S2", "S3"]
+
+    def test_open_shift_grace_of_zero_blocks_everything(self):
+        """With the grace set to 0 there is no grace: every open shift blocks."""
+        from datetime import datetime, timedelta
+        from unittest.mock import patch
+        from kreativ_attendance.attendance.quality import _split_open_shifts
+
+        now = datetime(2026, 12, 9, 14, 0, 0)
+        fresh = {
+            "name": "S1", "employee": "HR-1", "shift_date": "2026-12-09",
+            "status": "Missing Check-Out", "anomaly_reason": "missing_checkout",
+            "check_in": now - timedelta(minutes=5), "check_out": None,
+        }
+        with patch("kreativ_attendance.attendance.quality.now_datetime", return_value=now):
+            with patch(
+                "kreativ_attendance.attendance.settings.get",
+                return_value=0.0,
+            ):
+                open_shifts, blocking = _split_open_shifts([fresh])
+        assert open_shifts == []
+        assert [b["name"] for b in blocking] == ["S1"]
+
     def test_punch_state_map_direction(self):
         """Break/OT states must preserve direction, never all collapse to IN."""
         from kreativ_attendance.attendance.zkteco_sync import PUNCH_STATE_TO_LOG_TYPE

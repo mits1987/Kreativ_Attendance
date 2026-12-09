@@ -73,6 +73,23 @@ def previous_period(today=None):
 # Close
 # ---------------------------------------------------------------------------
 
+@frappe.whitelist()
+def run_month_close(year: int = None, month: int = None) -> dict:
+    """Run the month close on demand, from the Attendance Month Console.
+
+    The console's "Run Month Close" button used to call `run_monthly_close`,
+    a function that does not exist, and `monthly_close` itself was not
+    whitelisted — so there was no client-callable way to run the close at
+    all, and the broken button answered with HTTP 417.
+
+    This is the thin, callable wrapper around `monthly_close`.
+    """
+    frappe.only_for(("System Manager", "HR Manager", "HR User"))
+    if not year or not month:
+        frappe.throw("Both year and month are required")
+    return monthly_close(int(year), int(month))
+
+
 def monthly_close(year: int, month: int) -> dict:
     from kreativ_attendance.attendance.service import recalculate_period
     from kreativ_attendance.attendance.quality import get_month_issues, format_issues

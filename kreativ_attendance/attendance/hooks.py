@@ -61,6 +61,38 @@ def on_employee_renamed(doc, method=None, old=None, new=None, merge=None):
     on_employee_updated(doc, method)
 
 
+def on_salary_structure_assignment_validate(doc, method=None):
+    """Keep the Salary Structure Assignment `base` equal to Rate of Wages.
+
+    Rate of Wages = Basic + HRA + Conveyance + Medical + Other, which lives
+    on the Employee record as kg_basic / kg_hra / kg_conveyance / kg_medical /
+    kg_other. The assignment's `base` is the same figure.
+
+    They drifted apart: HR-EMP-89 had base 24,000 against a kg_* sum of
+    25,200. The overtime rate is derived from Rate of Wages, so whichever
+    source the code happened to read decided what the overtime was worth.
+    The Employee record is the authoritative one, so it wins and the
+    assignment is brought into line whenever it is saved.
+
+    A submitted assignment is frozen — Frappe will not re-run validate on it —
+    so this only ever touches drafts.
+    """
+    if not doc.employee:
+        return
+    emp = frappe.db.get_value(
+        "Employee", doc.employee,
+        ["kg_basic", "kg_hra", "kg_conveyance", "kg_medical", "kg_other"],
+        as_dict=True,
+    ) or {}
+    total = sum(float(emp.get(k) or 0) for k in
+                ("kg_basic", "kg_hra", "kg_conveyance", "kg_medical", "kg_other"))
+    if total <= 0:
+        # No kg_* amounts on the Employee — leave whatever HR put there.
+        return
+    if float(doc.base or 0) != total:
+        doc.base = total
+
+
 def _enqueue_recalc(doc):
     # Deduplicate per employee-month: a 5-minute device sync inserts many
     # checkins for the same employee, and each full-month rebuild is

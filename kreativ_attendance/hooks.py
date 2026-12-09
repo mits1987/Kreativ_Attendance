@@ -56,6 +56,11 @@ doc_events = {
         "on_update": "kreativ_attendance.attendance.hooks.on_employee_updated",
         "after_rename": "kreativ_attendance.attendance.hooks.on_employee_renamed",
     },
+    "Salary Structure Assignment": {
+        # Keeps the assignment `base` (Rate of Wages) equal to the kg_* sum
+        # on the Employee, so the overtime rate has one source of truth.
+        "validate": "kreativ_attendance.attendance.hooks.on_salary_structure_assignment_validate",
+    },
     "Salary Slip": {
         # Payroll lock only. WhatsApp delivery: kreativ_notification.
         "on_submit": "kreativ_attendance.attendance.hooks.on_salary_slip_submit",
@@ -158,11 +163,16 @@ after_install = "kreativ_attendance.install.after_install"
 after_migrate = "kreativ_attendance.install.after_migrate"
 
 # Patches
+# NOTE: Frappe v16 runs patches from `kreativ_attendance/patches.txt`, not
+# from this file. The list below is kept as documentation only — adding a
+# patch here does NOT make it run.
 patches = [
-    "kreativ_attendance.patches.v16_0.add_openwa_settings_fields",
     "kreativ_attendance.patches.v16_0.add_punch_state_raw_field",
     "kreativ_attendance.patches.v16_0.add_openwa_webhook_fields",
     "kreativ_attendance.patches.v16_0.create_attendance_settings",
     "kreativ_attendance.patches.v16_0.retire_employee_standard_hours",
     "kreativ_attendance.patches.v16_0.setup_payroll_structure",
+    "kreativ_attendance.patches.v16_0.sync_lwf_rule",
+    "kreativ_attendance.patches.v16_0.set_open_shift_grace_hours",
+    "kreativ_attendance.patches.v16_0.fix_employee_user_roles",
 ]

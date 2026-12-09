@@ -28,7 +28,7 @@ frappe.listview_settings['KG Monthly Attendance Summary'] = {
 	},
 
 	onload(listview) {
-		listview.page.add_inner_button(__('Month Console'), () => {
+		listview.page.add_inner_button(__('Attendance Dashboard'), () => {
 			frappe.set_route('attendance-dashboard');
 		});
 
