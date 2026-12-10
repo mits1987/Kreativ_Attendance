@@ -61,6 +61,30 @@ def _reset_failure_streak():
     frappe.cache().delete_value(ZKTECO_FAILURE_CACHE_KEY)
 
 
+def _heartbeat(fieldname, value):
+    """Write a machine-updated field on the ZKTeco Config Single.
+
+    `update_modified=False` leaves the document's `modified` timestamp alone.
+
+    WHY: the scheduler refreshes these fields every few minutes (`last_sync`
+    on every sync, `token` on every re-auth). If they bumped `modified`,
+    every open ZKTeco Config form would immediately be stale, and Frappe
+    refuses to run any document method on it with
+
+        "ZKTeco Config has been modified after you have opened it.
+         Please refresh to get the latest document."
+
+    which broke the "Test Connection" button for anyone who left the page
+    open for more than a few minutes.
+
+    A real edit by a human still bumps `modified` normally — only the
+    machine heartbeat goes through here.
+    """
+    frappe.db.set_single_value(
+        "ZKTeco Config", fieldname, value, update_modified=False
+    )
+
+
 def _disable_sync():
     """Disable ZKTeco sync in config after circuit breaker trips."""
     frappe.db.set_single_value("ZKTeco Config", "enable_sync", 0)
@@ -690,8 +714,9 @@ def sync_zkteco_transactions():
                         "ZKTeco Sync Error",
                     )
 
-            # Update last sync time and commit everything together
-            frappe.db.set_single_value("ZKTeco Config", "last_sync", current_time)
+            # Update last sync time and commit everything together.
+            # See _heartbeat() for why `modified` is left alone.
+            _heartbeat("last_sync", current_time)
             frappe.db.commit()
 
             frappe.logger().info(
@@ -764,7 +789,8 @@ def _get_fresh_token():
             data = resp.json()
             access = data.get("access", "")
             if access:
-                frappe.db.set_single_value("ZKTeco Config", "token", access)
+                # Heartbeat write — see _heartbeat().
+                _heartbeat("token", access)
                 frappe.db.commit()
                 return access, "JWT", None
     except Exception:
@@ -780,7 +806,8 @@ def _get_fresh_token():
         resp.raise_for_status()
         token = resp.json().get("token", "")
         if token:
-            frappe.db.set_single_value("ZKTeco Config", "token", token)
+            # Heartbeat write — see _heartbeat().
+            _heartbeat("token", token)
             frappe.db.commit()
             return token, "Token", None
     except Exception as e:
