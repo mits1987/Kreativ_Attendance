@@ -23,7 +23,14 @@ DEFAULT_GRACE_HOURS = 36.0
 
 
 def execute():
-    if not frappe.db.has_column("KG Attendance Settings", "open_shift_grace_hours"):
+    # The field lives on a SINGLE, so its value is stored in `tabSingles` and
+    # there is no `tabKG Attendance Settings` table to inspect.
+    # `frappe.db.has_column("KG Attendance Settings", ...)` therefore raises
+    # TableMissingError and ABORTS the whole migration — which is what
+    # happened: this patch never completed and `bench migrate` could not run
+    # past it. The field's existence is a question for the doctype meta, not
+    # for the database schema.
+    if not frappe.get_meta("KG Attendance Settings").has_field("open_shift_grace_hours"):
         return
 
     current = frappe.db.get_single_value("KG Attendance Settings", "open_shift_grace_hours")

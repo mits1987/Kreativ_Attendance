@@ -10,10 +10,11 @@ issued June 2026 salary slips and wage register):
     gross         = sum(payable components) + incentive
 
     pf_wage       = basic_p + con_p + med_p + other_p        (excludes HRA, incentive)
-    pf_wage_capped= min(pf_wage, 15000)
+    pf_wage_capped= min(pf_wage, ceiling)   -- 15000 before 17 Sep 2026, 25000 after
     pf            = ROUND(pf_wage_capped * 12%, 0)
 
-    esi_wage      = basic_p                                   (basic only)
+    esi coverage  = full-cycle monthly basic <= 21000 (25000 if person with disability)
+    esi_wage      = basic_p                                   (basic only, PAID wage)
     esi           = CEIL(esi_wage * 0.75%)                     -- statutory: rounds UP
 
     pt            = 200 if gross >= 12000 else 0               (Gujarat slab)
@@ -46,9 +47,26 @@ attendance are mutually exclusive.
 
 import math
 
-PF_WAGE_CEILING = 15000.0
-PF_RATE = 0.12
-ESI_RATE = 0.0075
+from kreativ_attendance.attendance.statutory import (
+    ESI_RATE,
+    ESI_WAGE_CEILING,
+    ESI_WAGE_CEILING_PWD,
+    PF_RATE,
+    PF_WAGE_CEILING,
+    PF_WAGE_CEILING_PREVIOUS,
+    esi_wage_ceiling,
+    pf_wage_ceiling,
+)
+
+# Re-exported so `from ...payroll_math import PF_WAGE_CEILING` keeps working.
+__all__ = [
+    "PF_WAGE_CEILING", "PF_WAGE_CEILING_PREVIOUS", "PF_RATE",
+    "ESI_RATE", "ESI_WAGE_CEILING", "ESI_WAGE_CEILING_PWD",
+    "PT_THRESHOLD", "PT_AMOUNT", "LWF_AMOUNT", "DEFAULT_LWF_MONTHS",
+    "compute_salary", "compute_attendance", "compute_overtime_amount",
+    "compute_pay_days", "prorate", "lwf_applies", "lwf_for_month",
+]
+
 PT_THRESHOLD = 12000.0
 PT_AMOUNT = 200.0
 LWF_AMOUNT = 6.0
@@ -131,6 +149,12 @@ def compute_salary(
     pf_applicable=False, esi_applicable=False,
     it=0, advance=0, loan=0, lwf=LWF_AMOUNT,
     pay_days=None,
+    period_start=None,
+    pf_ceiling=None,
+    pf_ceiling_previous=None,
+    esi_ceiling=None,
+    esi_ceiling_pwd=None,
+    is_person_with_disability=False,
 ):
     """Full salary computation. Returns a dict of every intermediate figure.
 
@@ -138,6 +162,21 @@ def compute_salary(
     real Salary Slip must use the SAME number, and that number lives on the
     Monthly Attendance Summary row — so the preview passes the stored value
     rather than recomputing it and drifting.
+
+    STATUTORY PARAMETERS
+    --------------------
+    period_start           first day of the period being paid. It selects the
+                          PF wage ceiling in force (Rs 15,000 before the
+                          S.O. 5109(E) revision, Rs 25,000 from the first
+                          period starting on or after 17 Sep 2026). `None`
+                          means the current ceiling.
+    pf_ceiling             overrides the current PF wage ceiling.
+    pf_ceiling_previous    overrides the pre-revision PF wage ceiling.
+    esi_ceiling            ESI coverage ceiling (Rs 21,000).
+    esi_ceiling_pwd        ESI coverage ceiling for a person with disability
+                          (Rs 25,000).
+    is_person_with_disability
+                          which ESI ceiling applies.
     """
     if pay_days is None:
         pay_days = compute_pay_days(pd, wo, ph)
@@ -157,14 +196,35 @@ def compute_salary(
     # --- PF: basic + con + med + other (no HRA, no incentive, no OT), capped ---
     pf = 0.0
     pf_wage = 0.0
+    pf_wage_capped = 0.0
+    pf_cap = float(
+        pf_wage_ceiling(
+            period_start,
+            PF_WAGE_CEILING if pf_ceiling is None else pf_ceiling,
+            PF_WAGE_CEILING_PREVIOUS if pf_ceiling_previous is None else pf_ceiling_previous,
+        )
+    )
     if pf_applicable:
         pf_wage = basic_p + con_p + med_p + other_p
-        pf = _round(min(pf_wage, PF_WAGE_CEILING) * PF_RATE)
+        pf_wage_capped = min(pf_wage, pf_cap)
+        pf = _round(pf_wage_capped * PF_RATE)
 
-    # --- ESI: basic only, rounded UP ---
+    # --- ESI: coverage on the FULL-CYCLE wage, contribution on the PAID wage ---
+    # A high earner must not be pulled into ESI by a month of low pay, so
+    # coverage is judged on the unprorated monthly wage; the contribution
+    # follows the wage actually paid.
     esi = 0.0
     esi_wage = 0.0
-    if esi_applicable:
+    esi_coverage_wage = float(basic or 0)
+    esi_cap = esi_wage_ceiling(
+        is_person_with_disability,
+        esi_ceiling if esi_ceiling is not None else ESI_WAGE_CEILING,
+        esi_ceiling_pwd if esi_ceiling_pwd is not None else ESI_WAGE_CEILING_PWD,
+    )
+    esi_covered = bool(
+        esi_applicable and esi_coverage_wage > 0 and esi_coverage_wage <= esi_cap
+    )
+    if esi_covered:
         esi_wage = basic_p
         esi = float(math.ceil(esi_wage * ESI_RATE))
 
@@ -179,8 +239,13 @@ def compute_salary(
         "med_payable": med_p, "other_payable": other_p,
         "incentive": incentive, "overtime": overtime,
         "gross": gross,
-        "pf_wage": pf_wage, "pf": pf,
+        "pf_wage": pf_wage, "pf_wage_capped": pf_wage_capped,
+        "pf_ceiling": pf_cap, "pf": pf,
+        "pf_applicable": bool(pf_applicable),
         "esi_wage": esi_wage, "esi": esi,
+        "esi_coverage_wage": esi_coverage_wage, "esi_ceiling": esi_cap,
+        "esi_covered": esi_covered,
+        "esi_applicable": bool(esi_applicable),
         "pt": pt, "lwf": lwf,
         "it": float(it or 0), "advance": float(advance or 0), "loan": float(loan or 0),
         "total_deduction": total_ded,

@@ -241,9 +241,8 @@ def build_month(year: int, month: int, employee: str = None) -> dict:
 
         if existing:
             doc = frappe.get_doc(SUMMARY_DOCTYPE, existing["name"])
-            doc.update(values)
             doc.flags.recompute_pd = True
-            doc.save(ignore_permissions=True)
+            _save_summary(doc, values)
             updated += 1
         else:
             doc = frappe.get_doc(dict(doctype=SUMMARY_DOCTYPE, **values))
@@ -251,7 +250,15 @@ def build_month(year: int, month: int, employee: str = None) -> dict:
             doc.insert(ignore_permissions=True)
             created += 1
 
-    ghosts = _clear_ghost_rows(year, month, set(hours_map))
+    # The ghost sweep is a WHOLE-MONTH operation. When `build_month` is
+    # called for ONE employee (the per-checkin refresh path) the other
+    # employees' rows are perfectly alive — they simply are not in
+    # `hours_map` — so sweeping them here would zero out the whole company's
+    # Pay Days for that month. The sweep therefore only runs on a full-month
+    # build; a single-employee build may only touch its own row.
+    ghosts = []
+    if not employee:
+        ghosts = _clear_ghost_rows(year, month, set(hours_map))
 
     return {
         "period": period,
@@ -262,6 +269,32 @@ def build_month(year: int, month: int, employee: str = None) -> dict:
         "ghost_rows_cleared": ghosts,
         "using_default_standard_hours": sorted(using_default),
     }
+
+
+def _save_summary(doc, values: dict, attempts: int = 3):
+    """Save a summary row, surviving a concurrent writer.
+
+    Two recalcs can be in flight at the same time — the ZKTeco sync and a
+    manual rebuild, say — and both load the same summary row. The second one
+    to save then hits Frappe's TimestampMismatchError, because the row's
+    `modified` moved under it. The fix is to reload the row, re-apply the
+    values and try again: the values are a pure function of the shift table,
+    so writing them again is harmless and correct.
+
+    The values are re-applied after every reload — `reload()` throws the
+    pending update away, so a retry that did not re-apply them would quietly
+    write the OLD figures back.
+    """
+    for attempt in range(attempts):
+        doc.update(values)
+        doc.flags.recompute_pd = True
+        try:
+            doc.save(ignore_permissions=True)
+            return
+        except frappe.TimestampMismatchError:
+            if attempt == attempts - 1:
+                raise
+            doc.reload()
 
 
 def _clear_ghost_rows(year: int, month: int, employees_with_shifts: set) -> list:
@@ -290,7 +323,7 @@ def _clear_ghost_rows(year: int, month: int, employees_with_shifts: set) -> list
         if r["employee"] in employees_with_shifts:
             continue
         doc = frappe.get_doc(SUMMARY_DOCTYPE, r["name"])
-        doc.update({
+        _save_summary(doc, {
             "total_hours": 0.0,
             "capped_hours": 0.0,
             "shift_count": 0,
@@ -300,8 +333,6 @@ def _clear_ghost_rows(year: int, month: int, employees_with_shifts: set) -> list
             "ot_amount": 0.0,
             "required_hours": 0.0,
         })
-        doc.flags.recompute_pd = True
-        doc.save(ignore_permissions=True)
         ghosts.append(r["employee"])
     return ghosts
 

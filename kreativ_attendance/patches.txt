@@ -1,8 +1,14 @@
+[pre_model_sync]
 kreativ_attendance.patches.v16_0.add_punch_state_raw_field
 kreativ_attendance.patches.v16_0.add_openwa_webhook_fields
 kreativ_attendance.patches.v16_0.create_attendance_settings
 kreativ_attendance.patches.v16_0.retire_employee_standard_hours
 kreativ_attendance.patches.v16_0.setup_payroll_structure
 kreativ_attendance.patches.v16_0.sync_lwf_rule
+kreativ_attendance.patches.v16_0.sync_pf_esi_rule
 kreativ_attendance.patches.v16_0.set_open_shift_grace_hours
 kreativ_attendance.patches.v16_0.fix_employee_user_roles
+
+[post_model_sync]
+kreativ_attendance.patches.v16_0.seed_statutory_settings
+kreativ_attendance.patches.v16_0.prepare_payroll_setup

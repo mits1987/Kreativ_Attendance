@@ -36,6 +36,7 @@ which is also what prices overtime.
 import frappe
 
 from kreativ_attendance.attendance.lwf import lwf_condition
+from kreativ_attendance.attendance import statutory
 
 STRUCTURE_NAME = "Kreativ Gravures Monthly"
 
@@ -47,6 +48,24 @@ def _lwf_months():
         return kg_settings.lwf_months()
     except Exception:
         return "6,12"
+
+
+def _statutory():
+    """The statutory ceilings from KG Attendance Settings.
+
+    Falls back to the statutory defaults when the settings cannot be read (a
+    fresh install, or a patch run before the settings doctype exists).
+    """
+    try:
+        from kreativ_attendance.attendance import settings as kg_settings
+        return kg_settings.statutory_settings()
+    except Exception:
+        return {
+            "pf_wage_ceiling": statutory.PF_WAGE_CEILING,
+            "pf_wage_ceiling_previous": statutory.PF_WAGE_CEILING_PREVIOUS,
+            "esi_wage_ceiling": statutory.ESI_WAGE_CEILING,
+            "esi_wage_ceiling_pwd": statutory.ESI_WAGE_CEILING_PWD,
+        }
 
 # --- Employee custom fields ------------------------------------------------
 EMPLOYEE_FIELDS = [
@@ -93,7 +112,15 @@ EMPLOYEE_FIELDS = [
     {
         "fieldname": "esi_applicable", "fieldtype": "Check", "label": "ESI Applicable",
         "insert_after": "pf_applicable", "default": "0",
-        "description": "Column L. This is a registration flag, not a gross-pay test.",
+        "description": "Column L. This is a registration flag, not a gross-pay test: "
+                       "whether ESI is actually deducted also depends on the statutory "
+                       "coverage ceiling (see KG Attendance Settings).",
+    },
+    {
+        "fieldname": "is_person_with_disability", "fieldtype": "Check",
+        "label": "Person with Disability", "insert_after": "esi_applicable", "default": "0",
+        "description": "Decides which ESI coverage ceiling applies: Rs 25,000 for a "
+                       "person with disability, Rs 21,000 otherwise.",
     },
 ]
 
@@ -117,6 +144,25 @@ def excel_round(expr: str) -> str:
     return f"floor(({expr}) + 0.5)"
 
 
+def _pf_formula() -> str:
+    """The PF formula, with the ceilings read from KG Attendance Settings."""
+    s = _statutory()
+    return statutory.pf_formula(
+        current=s["pf_wage_ceiling"],
+        previous=s["pf_wage_ceiling_previous"],
+    )
+
+
+def _esi_condition() -> str:
+    """The ESI coverage condition, with the ceilings read from KG Attendance
+    Settings."""
+    s = _statutory()
+    return statutory.esi_condition(
+        normal=s["esi_wage_ceiling"],
+        pwd=s["esi_wage_ceiling_pwd"],
+    )
+
+
 COMPONENTS = [
     # (name, abbr, type, formula, condition, depends_on_payment_days, extras)
     ("Basic", "B", "Earning", excel_round(f"kg_basic {PRORATE}"), "", 0,
@@ -138,23 +184,31 @@ COMPONENTS = [
 
     # --- Deductions ---
     # PF wage = Basic + Conveyance + Medical + Other  (NOT HRA, NOT OT, NOT bonus),
-    # capped at 15000, at 12%.
+    # capped at the statutory wage ceiling, at 12%.
     # Verified against the issued June slips for both PF employees:
     #   KR016  9772 -> 1173      KR052  17610 -> capped 15000 -> 1800
+    # The ceiling moved from 15000 to 25000 with effect from 17 Sep 2026
+    # (S.O. 5109(E)); the formula picks the ceiling by the pay period's start
+    # date, so June and earlier keep reproducing the issued slips and every
+    # month from October 2026 uses 25000 in full.
     ("PF", "PF", "Deduction",
-     excel_round("min((B + CA + MA + OA), 15000) * 0.12"), "pf_applicable", 0, {}),
+     _pf_formula(), statutory.pf_condition(), 0,
+     {"component_type": "Provident Fund"}),
 
-    # ESI = 0.75% of Basic, rounded UP (statutory). The `+ 0.4999` is a ceiling
-    # that avoids needing math.ceil inside the formula sandbox.
+    # ESI = 0.75% of the PAID basic wage, rounded UP (statutory).
+    # Coverage is judged on the FULL-CYCLE monthly wage (kg_basic on the
+    # Employee record), so a month of loss of pay cannot pull a high earner
+    # into ESI; the contribution follows the wage actually paid.
     #   KR016  9772 * 0.75% = 73.29 -> 74     KR052  14000 -> 105
     ("ESI", "ESI", "Deduction",
-     "round(B * 0.0075 + 0.4999)", "esi_applicable", 0, {}),
+     statutory.esi_formula(), _esi_condition(), 0, {}),
 
     # Gujarat Professional Tax slab: 200 when gross reaches 12000.
     # Gross is summed explicitly rather than using gross_pay, which is not
     # reliably populated at deduction-evaluation time in every HRMS version.
     ("PT", "PT", "Deduction", "200",
-     "(B + HRA + CA + MA + OA + OT + PB) >= 12000", 0, {}),
+     "(B + HRA + CA + MA + OA + OT + PB) >= 12000", 0,
+     {"component_type": "Professional Tax"}),
 
     # LWF is a HALF-YEARLY deduction in Gujarat: June and December only.
     # The formula used to be the bare constant "6", so the Rs 6 was taken out
@@ -213,6 +267,16 @@ def _create_employee_fields():
     print(f"Employee custom fields ensured ({len(EMPLOYEE_FIELDS)} fields).")
 
 
+def _has_component_type_field() -> bool:
+    """True when HRMS's India-layer `component_type` field exists on Salary
+    Component. It is created by hrms.regional.india.setup."""
+    try:
+        meta = frappe.get_meta("Salary Component")
+    except Exception:
+        return False
+    return any(df.fieldname == "component_type" for df in meta.fields)
+
+
 def _create_components(company):
     for name, abbr, ctype, formula, condition, dopd, extras in COMPONENTS:
         values = {
@@ -226,6 +290,11 @@ def _create_components(company):
             "disabled": 0,
         }
         values.update(extras)
+        # `component_type` is HRMS's own India-layer field on Salary Component
+        # (Provident Fund / Professional Tax). It only exists once the HRMS
+        # India regional setup has run, so it is set only when present.
+        if "component_type" in values and not _has_component_type_field():
+            values.pop("component_type")
 
         if frappe.db.exists("Salary Component", name):
             doc = frappe.get_doc("Salary Component", name)

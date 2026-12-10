@@ -27,6 +27,12 @@
     "lwf_applicable",
     "lwf_amount",
     "lwf_months",
+    "statutory_section",
+    "pf_wage_ceiling",
+    "pf_wage_ceiling_previous",
+    "column_break_statutory",
+    "esi_wage_ceiling",
+    "esi_wage_ceiling_pwd",
     "close_section",
     "monthly_auto_close",
     "close_day",
@@ -160,6 +166,43 @@
       "default": "6,12",
       "label": "LWF Months",
       "description": "Comma-separated month numbers, e.g. 6,12 for June and December. No deduction in any other month."
+    },
+    {
+      "fieldname": "statutory_section",
+      "fieldtype": "Section Break",
+      "label": "Statutory Deductions"
+    },
+    {
+      "fieldname": "pf_wage_ceiling",
+      "fieldtype": "Currency",
+      "default": "25000",
+      "label": "PF Wage Ceiling (current)",
+      "description": "The maximum monthly wage PF is charged on. Raised from Rs 15,000 to Rs 25,000 with effect from 17 September 2026 (S.O. 5109(E)). A pay period uses this ceiling when it STARTS on or after that date; earlier periods use the ceiling below."
+    },
+    {
+      "fieldname": "pf_wage_ceiling_previous",
+      "fieldtype": "Currency",
+      "default": "15000",
+      "label": "PF Wage Ceiling (before 17 Sep 2026)",
+      "description": "Kept so that months paid before the revision reproduce the slips that were actually issued. Not a live knob - change it only to reproduce a historical month."
+    },
+    {
+      "fieldname": "column_break_statutory",
+      "fieldtype": "Column Break"
+    },
+    {
+      "fieldname": "esi_wage_ceiling",
+      "fieldtype": "Currency",
+      "default": "21000",
+      "label": "ESI Wage Ceiling",
+      "description": "An employee is covered by ESI only while their full-cycle monthly wage is at or below this figure. Coverage is judged on the monthly wage, not on the wage actually paid, so a month of loss of pay cannot pull a high earner into ESI."
+    },
+    {
+      "fieldname": "esi_wage_ceiling_pwd",
+      "fieldtype": "Currency",
+      "default": "25000",
+      "label": "ESI Wage Ceiling (person with disability)",
+      "description": "The higher ESI ceiling that applies to a person with disability, per the ESI notification."
     },
     {
       "fieldname": "close_section",

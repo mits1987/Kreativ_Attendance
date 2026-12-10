@@ -58,7 +58,14 @@ function show_calculation(frm) {
 	frm.dashboard.clear_headline();
 	if (!frm.__calc_wrapper) {
 		frm.__calc_wrapper = $('<div style="margin:12px 0"></div>');
-		frm.dashboard.wrapper.append(frm.__calc_wrapper);
+		// Frappe v16 has no `frm.dashboard.wrapper` — the dashboard's own
+		// container is `frm.dashboard.parent`. Appending to the old name threw
+		// "Cannot read properties of undefined (reading 'append')" and the
+		// calculation box never appeared at all.
+		const $host = (frm.dashboard && frm.dashboard.parent && frm.dashboard.parent.length)
+			? frm.dashboard.parent
+			: (frm.layout && frm.layout.wrapper ? frm.layout.wrapper : frm.wrapper);
+		$host.append(frm.__calc_wrapper);
 	}
 	frm.__calc_wrapper.html(html);
 }
@@ -121,9 +128,13 @@ function add_actions(frm) {
 	}
 
 	frm.add_custom_button(__('View this month\'s shifts'), () => {
+		// "Between" with the exact capitalisation, and ISO dates: Frappe only
+		// turns a Date field into a DateRange control for that condition, and
+		// the DateRange control accepts YYYY-MM-DD only. Anything else drops
+		// the filter and lists every shift of every employee.
 		frappe.set_route('List', 'KG Employee Attendance Shift', {
 			employee: frm.doc.employee,
-			shift_date: ['between', [
+			shift_date: ['Between', [
 				`${frm.doc.period_year}-${String(frm.doc.period_month).padStart(2, '0')}-01`,
 				frappe.datetime.add_days(
 					frappe.datetime.add_months(

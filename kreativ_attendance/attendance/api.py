@@ -5,6 +5,8 @@ Exposed via /api/method/kreativ_attendance.attendance.api.<name>
 import frappe
 from frappe import _
 
+from datetime import date
+
 from kreativ_attendance.attendance.service import (
     recalculate_period,
     recalculate_employee_for_period,
@@ -243,6 +245,7 @@ def preview_payroll(year: int = None, month: int = None) -> dict:
     lwf_amount = float(kg_settings.get("lwf_amount", 6) or 0)
     lwf_months = kg_settings.get("lwf_months", "6,12")
     lwf = lwf_for_month(month, lwf_months, lwf_amount)
+    statutory = kg_settings.statutory_settings()
 
     summaries = frappe.get_all(
         "KG Monthly Attendance Summary",
@@ -262,11 +265,15 @@ def preview_payroll(year: int = None, month: int = None) -> dict:
         filters={"name": ["in", emp_ids]},
         fields=["name", "employee_name", "salary_sheet_id",
                 "kg_basic", "kg_hra", "kg_conveyance", "kg_medical", "kg_other",
-                "pf_applicable", "esi_applicable"],
+                "pf_applicable", "esi_applicable", "is_person_with_disability"],
     )
     emp_map = {e.name: e for e in emps}
 
     bonuses = _production_bonus_map(emp_ids, year, month)
+
+    # The pay period runs from the 1st to the last day of the month. It
+    # selects which PF wage ceiling is in force (see attendance/statutory.py).
+    period_start = date(year, month, 1)
 
     rows = []
     for s in summaries:
@@ -289,6 +296,12 @@ def preview_payroll(year: int = None, month: int = None) -> dict:
             pf_applicable=bool(e.get("pf_applicable")),
             esi_applicable=bool(e.get("esi_applicable")),
             lwf=lwf,
+            period_start=period_start,
+            pf_ceiling=statutory["pf_wage_ceiling"],
+            pf_ceiling_previous=statutory["pf_wage_ceiling_previous"],
+            esi_ceiling=statutory["esi_wage_ceiling"],
+            esi_ceiling_pwd=statutory["esi_wage_ceiling_pwd"],
+            is_person_with_disability=bool(e.get("is_person_with_disability")),
         )
         result["employee"] = s.employee
         result["employee_name"] = s.employee_name
@@ -313,6 +326,20 @@ def preview_payroll(year: int = None, month: int = None) -> dict:
         "lwf": sum(r["lwf"] for r in rows),
         "employees": len(rows),
         "stale_rows": sum(1 for r in rows if r["stale"]),
+        # Statutory coverage — how many employees are actually inside the
+        # ESI ceiling, and who is registered but above it.
+        "pf_ceiling": rows[0]["pf_ceiling"] if rows else 0,
+        "esi_ceiling": rows[0]["esi_ceiling"] if rows else 0,
+        "esi_covered": sum(1 for r in rows if r["esi_covered"]),
+        # Employees who ARE registered for ESI but whose full-cycle wage is
+        # above the ceiling: the ceiling stops the deduction, it does not
+        # remove the registration.
+        "esi_registered_above_ceiling": [
+            {"employee": r["employee"], "employee_name": r["employee_name"],
+             "coverage_wage": r["esi_coverage_wage"], "ceiling": r["esi_ceiling"]}
+            for r in rows
+            if r["esi_applicable"] and r["esi_coverage_wage"] > r["esi_ceiling"]
+        ],
     }
 
     return {"rows": rows, "totals": totals, "lwf_month": lwf}

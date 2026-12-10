@@ -314,6 +314,40 @@ def recalculate_period(year: int, month: int, employee: str = None) -> dict:
         snapshot, period_start.date(), period_end.date()
     )
 
+    # Refresh the Draft summary rows so they agree with the shift table.
+    #
+    # WHY THIS MATTERS
+    # ----------------
+    # The Monthly Attendance Summary holds the Pay Days, the hours and the
+    # anomaly count. It was built from the shift table at some point in time,
+    # and a punch that arrives later changes the shift table without touching
+    # the summary.
+    #
+    # The December 2026 close showed the damage: the OUT punch for the 9th
+    # arrived at 18:44, after the summary had been built at 16:05. The shift
+    # became a clean pair, but the summary still said "1 anomaly" and still
+    # held the hours from before the OUT punch — nine hours short on one
+    # employee. The dashboard then linked to an anomaly that no longer existed,
+    # and the link landed on an empty list.
+    #
+    # Only DRAFT rows are refreshed. A Reviewed or Locked row is a signed-off
+    # figure: it is deliberately left alone so that a late punch cannot
+    # rewrite what a human has already approved. The payroll's stale-hours
+    # guard refuses to build a payslip from a row that no longer matches the
+    # shift table, so a Reviewed row that has gone stale is caught before it
+    # can be paid.
+    summary_result = {}
+    try:
+        from kreativ_attendance.attendance.summary import build_month
+
+        summary_result = build_month(year, month, employee=employee)
+        frappe.db.commit()
+    except Exception:
+        frappe.log_error(
+            title="KG Attendance: could not refresh the summary after a recalc",
+            message=frappe.get_traceback(),
+        )
+
     return {
         "employees": emps_processed,
         "paired": total_paired,
@@ -322,6 +356,8 @@ def recalculate_period(year: int, month: int, employee: str = None) -> dict:
         "skipped_locked": sorted(locked_emps) if not employee else [],
         "verifications_restored": verification_result.get("restored", 0),
         "verifications_dropped": verification_result.get("dropped", []),
+        "summary_updated": summary_result.get("updated", 0),
+        "summary_preserved": summary_result.get("preserved", 0),
         "period": f"{year}-{month:02d}",
     }
 

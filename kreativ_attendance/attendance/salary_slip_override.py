@@ -34,7 +34,7 @@ reach a Salary Slip.
 
 GUARDS
 ------
-Three checks refuse to let a wrong payslip through:
+Four checks refuse to let a wrong payslip through:
 
   1. STALE SUMMARY — the summary is compared against a fresh aggregate of the
      shift table. A summary built before the last punches arrived would
@@ -48,13 +48,31 @@ Three checks refuse to let a wrong payslip through:
      Salary whose payroll_date falls inside the Payroll Entry period. If the
      overtime row exists but sits outside the period, the overtime would be
      silently dropped from the payslip.
+  4. STATUTORY MISMATCH — after HRMS calculates the PF and ESI rows, they are
+     recomputed independently from the slip's own earnings using the same
+     rule the pure engine uses. A stale formula on a submitted Salary
+     Structure Assignment, a changed ceiling, or a hand-edited component
+     shows up as a refusal instead of a wrong payslip.
 """
+import math
+
 import frappe
 
 try:
     from hrms.payroll.doctype.salary_slip.salary_slip import SalarySlip
 except ImportError:  # pragma: no cover - older layouts
     from erpnext.payroll.doctype.salary_slip.salary_slip import SalarySlip
+
+# The wage components PF is charged on, by the abbreviation the Salary
+# Structure uses (B + CA + MA + OA — no HRA, no overtime, no bonus).
+PF_WAGE_ABBRS = ("B", "CA", "MA", "OA")
+ESI_WAGE_ABBR = "B"
+PF_COMPONENT = "PF"
+ESI_COMPONENT = "ESI"
+
+# A rupee of tolerance: HRMS stores the amounts as floats rounded to the
+# component's precision, so an exact match is not guaranteed on a .5 boundary.
+STATUTORY_TOLERANCE = 1.0
 
 
 class KGSalarySlip(SalarySlip):
@@ -75,6 +93,127 @@ class KGSalarySlip(SalarySlip):
         self._kg_summary = summary
 
         self._kg_guard_overtime_pickup(summary)
+
+    def calculate_net_pay(self, *args, **kwargs):
+        """Recompute the statutory rows after HRMS has calculated them.
+
+        HRMS evaluates the PF and ESI formulas inside its own sandbox. This
+        recomputes both from the slip's own earnings using the same rule the
+        pure engine uses, and refuses the slip when the two disagree. It is
+        the last line of defence: a stale formula on a submitted Salary
+        Structure Assignment, a changed ceiling, or a hand-edited component
+        all show up here as a mismatch instead of as a wrong payslip.
+        """
+        super().calculate_net_pay(*args, **kwargs)
+        self._kg_verify_statutory_rows()
+
+    # ------------------------------------------------------------------
+    # Statutory cross-check
+    # ------------------------------------------------------------------
+
+    def _kg_verify_statutory_rows(self):
+        from kreativ_attendance.attendance import settings as kg_settings
+        from kreativ_attendance.attendance import statutory
+        from kreativ_attendance.attendance.payroll_math import _round
+
+        earnings = {}
+        for row in self.earnings or []:
+            abbr = row.get("abbr")
+            if abbr:
+                earnings[abbr] = row
+
+        employee = frappe.db.get_value(
+            "Employee",
+            self.employee,
+            ["kg_basic", "pf_applicable", "esi_applicable", "is_person_with_disability"],
+            as_dict=True,
+        ) or {}
+
+        # --- PF: capped wage x 12%, on the wages actually paid ---
+        cap = statutory.pf_wage_ceiling(
+            frappe.utils.getdate(self.start_date) if self.start_date else None,
+            kg_settings.pf_wage_ceiling(),
+            kg_settings.pf_wage_ceiling_previous(),
+        )
+        paid_pf_wage = sum(
+            frappe.utils.flt((earnings.get(a) or {}).get("amount")) for a in PF_WAGE_ABBRS
+        )
+        expected_pf = (
+            _round(min(paid_pf_wage, cap) * statutory.PF_RATE)
+            if int(employee.get("pf_applicable") or 0)
+            else 0.0
+        )
+
+        # --- ESI: coverage on the full-cycle wage, contribution on the paid wage ---
+        coverage_wage = frappe.utils.flt(employee.get("kg_basic"))
+        esi_cap = statutory.esi_wage_ceiling(
+            bool(int(employee.get("is_person_with_disability") or 0)),
+            kg_settings.esi_wage_ceiling(),
+            kg_settings.esi_wage_ceiling_pwd(),
+        )
+        esi_covered = bool(
+            int(employee.get("esi_applicable") or 0)
+            and coverage_wage > 0
+            and coverage_wage <= esi_cap
+        )
+        expected_esi = 0.0
+        if esi_covered:
+            paid_esi_wage = frappe.utils.flt((earnings.get(ESI_WAGE_ABBR) or {}).get("amount"))
+            expected_esi = float(math.ceil(paid_esi_wage * statutory.ESI_RATE))
+
+        actual_pf = self._kg_deduction_total(PF_COMPONENT)
+        actual_esi = self._kg_deduction_total(ESI_COMPONENT)
+
+        problems = []
+        if abs(actual_pf - expected_pf) > STATUTORY_TOLERANCE:
+            problems.append(
+                "PF is {0:.2f} on this slip but the statutory rule gives {1:.2f} "
+                "(PF wage {2:.2f}, ceiling {3:.2f}).".format(
+                    actual_pf, expected_pf, paid_pf_wage, cap
+                )
+            )
+        if abs(actual_esi - expected_esi) > STATUTORY_TOLERANCE:
+            if not esi_covered and actual_esi:
+                reason = "this employee is outside the ESI coverage ceiling of {0:.2f}".format(esi_cap)
+            else:
+                reason = "the ESI wage paid is {0:.2f}".format(
+                    frappe.utils.flt((earnings.get(ESI_WAGE_ABBR) or {}).get("amount"))
+                )
+            problems.append(
+                "ESI is {0:.2f} on this slip but the statutory rule gives {1:.2f} ({2}).".format(
+                    actual_esi, expected_esi, reason
+                )
+            )
+
+        if not problems:
+            return
+
+        frappe.throw(
+            "The statutory deductions on this payslip do not match the "
+            "statutory rule.\n\n"
+            + "\n".join(problems)
+            + "\n\nThe PF / ESI formula on the Salary Component, the Salary Structure "
+              "or this employee's Salary Structure Assignment is out of date. "
+              "Run the sync_pf_esi_rule patch (bench migrate), then create the "
+              "slip again. The payslip was NOT created.",
+            title="Statutory deduction mismatch",
+        )
+
+    def _kg_deduction_total(self, component: str) -> float:
+        """The slip's own total for one statutory component.
+
+        Rows that came from an Additional Salary are left out: they are a
+        deliberate correction on top of the structure row, not the statutory
+        calculation itself.
+        """
+        total = 0.0
+        for row in self.deductions or []:
+            if row.salary_component != component:
+                continue
+            if row.get("additional_salary"):
+                continue
+            total += frappe.utils.flt(row.get("amount"))
+        return total
 
     # ------------------------------------------------------------------
     # Guards

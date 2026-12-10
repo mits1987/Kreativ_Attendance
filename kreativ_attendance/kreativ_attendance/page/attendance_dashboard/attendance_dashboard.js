@@ -37,6 +37,7 @@ frappe.pages['attendance-dashboard'].on_page_load = function (wrapper) {
 		issues: [],
 		rows: [],
 		bonus: [],
+		payroll: null,
 		tab: 'steps',
 	};
 	// Default to the PREVIOUS month: that is the one being closed.
@@ -105,6 +106,12 @@ frappe.pages['attendance-dashboard'].on_page_load = function (wrapper) {
 			method: 'kreativ_attendance.attendance.api_ui.bonus_rows',
 			args: { year: state.year, month: state.month },
 			callback(r) { state.bonus = r.message || []; render(); },
+		});
+		frappe.call({
+			method: 'kreativ_attendance.attendance.api_ui.payroll_status',
+			args: { year: state.year, month: state.month },
+			callback(r) { state.payroll = r.message || null; render(); },
+			error() { state.payroll = null; },
 		});
 	}
 
@@ -207,6 +214,7 @@ frappe.pages['attendance-dashboard'].on_page_load = function (wrapper) {
 			['issues', __('Issues') + (state.issues.length ? ` (${state.issues.length})` : '')],
 			['summary', __('Pay Days') + (state.rows.length ? ` (${state.rows.length})` : '')],
 			['bonus', __('Production Bonus')],
+			['payroll', __('Salary Slips')],
 		];
 		const $nav = $('<div class="kg-tabs"></div>');
 		tabs.forEach(([k, l]) => {
@@ -220,6 +228,7 @@ frappe.pages['attendance-dashboard'].on_page_load = function (wrapper) {
 		if (state.tab === 'issues') render_issues($pane);
 		else if (state.tab === 'summary') render_summary($pane);
 		else if (state.tab === 'bonus') render_bonus($pane);
+		else if (state.tab === 'payroll') render_payroll($pane);
 		else render_overview($pane, d);
 	}
 
@@ -320,10 +329,13 @@ frappe.pages['attendance-dashboard'].on_page_load = function (wrapper) {
 
 	/** Open the employee's Employee Checkin list for the whole month. */
 	function open_punches(r) {
-		// Convert YYYY-MM-DD dates to user's date format (dd-mm-yyyy) so the
-		// Between filter on the Datetime field parses correctly.
-		var from = frappe.datetime.str_to_user(r.month_from);
-		var to = frappe.datetime.str_to_user(r.month_to);
+		// ISO dates and the exact spelling "Between": Frappe only turns a Date
+		// field into a DateRange control for that condition, and the DateRange
+		// control accepts YYYY-MM-DD only. Anything else silently drops the
+		// filter and shows every punch of every employee.
+		var month = state.year + '-' + String(state.month).padStart(2, '0');
+		var from = month + '-01';
+		var to = frappe.datetime.month_end(month + '-01');
 		frappe.route_options = {
 			employee: r.employee,
 			time: ['Between', [from, to]],
@@ -348,14 +360,19 @@ frappe.pages['attendance-dashboard'].on_page_load = function (wrapper) {
 
 		// Helper: open KG Employee Attendance Shift list for an employee's anomalies
 		function open_anomalies_for_employee(employee, employee_name) {
-			var last_day = frappe.datetime.month_end(state.year + '-' + String(state.month).padStart(2, '0') + '-01');
-			var from = frappe.datetime.str_to_user(state.year + '-' + String(state.month).padStart(2, '0') + '-01');
-			var to = frappe.datetime.str_to_user(last_day);
+			var month = state.year + '-' + String(state.month).padStart(2, '0');
+			var from = month + '-01';
+			var to = frappe.datetime.month_end(month + '-01');
 
+			// The condition must be exactly "Between" (Frappe converts a Date
+			// field to a DateRange control only for that exact spelling) and the
+			// dates must be ISO. A lower-case "between" leaves a plain Date
+			// control, which rejects the value, drops the filter from the URL
+			// and shows an empty list.
 			frappe.route_options = {
 				status: ['in', ['Anomaly', 'Missing Check-Out']],
 				employee: employee,
-				shift_date: ['between', [from, to]],
+				shift_date: ['Between', [from, to]],
 			};
 			frappe.set_route('List', 'KG Employee Attendance Shift', 'List');
 		}
@@ -385,7 +402,9 @@ frappe.pages['attendance-dashboard'].on_page_load = function (wrapper) {
 				<td class="r">${fmt(r.ot_hours)}</td>
 				<td class="r">${r.ot_amount ? format_currency(r.ot_amount) : '—'}</td>
 				<td><span class="kg-pill kg-pill-${(r.status || '').toLowerCase()}">${r.status}</span></td>
-				<td class="r"><a href="#" class="kg-anomaly-link" data-emp="${r.employee}" style="color:#ff4d4d; font-weight:600; cursor:pointer;">${anomaly_count}</a></td>
+				<td class="r">${anomaly_count
+					? `<a href="#" class="kg-anomaly-link" data-emp="${r.employee}" style="color:#ff4d4d; font-weight:600; cursor:pointer;">${anomaly_count}</a>`
+					: '<span style="color:var(--text-muted);">0</span>'}</td>
 				<td class="kg-actions"></td>
 			</tr>`);
 			$(`<button class="btn btn-xs btn-default">${__('Open')}</button>`)
@@ -502,6 +521,169 @@ frappe.pages['attendance-dashboard'].on_page_load = function (wrapper) {
 			},
 		});
 		d.show();
+	}
+
+	// ======================================================================
+	// PAYROLL — the payslips
+	// ======================================================================
+
+	/**
+	 * The Salary Slips tab.
+	 *
+	 * It answers three questions in one place:
+	 *   1. Is the month ready to pay?      -> the checklist
+	 *   2. What did HRMS actually calculate? -> the reconciliation table
+	 *   3. What can I do next?             -> one button, in plain English
+	 *
+	 * The reconciliation table is the important one: it puts the pure engine's
+	 * number next to the number HRMS put on the payslip, line by line. A
+	 * difference is never hidden — a slip that disagrees with the engine is
+	 * deleted by the generator, not left for a human to spot.
+	 */
+	function render_payroll($p) {
+		const st = state.payroll;
+		if (!st || !st.readiness) {
+			$p.append(`<div class="kg-loading">${__('Checking payroll readiness…')}</div>`);
+			return;
+		}
+		const r = st.readiness;
+		const cmp = st.reconcile || { rows: [], slips: 0, problems: 0, missing_slips: [] };
+
+		// --- headline -----------------------------------------------------
+		const $head = $(`<div class="kg-payroll-head kg-payroll-${r.ready ? 'ready' : 'blocked'}"></div>`);
+		if (r.ready) {
+			$head.append(`<div class="kg-payroll-headline">${__('This month is ready to pay')}</div>`);
+			$head.append(`<div class="kg-payroll-sub">${__('{0} employee(s) with a wage are in this month.', [r.payable])}</div>`);
+		} else {
+			$head.append(`<div class="kg-payroll-headline">${__('This month is NOT ready to pay')}</div>`);
+			$head.append(`<div class="kg-payroll-sub">${__('{0} thing(s) have to be fixed first:', [r.blocking.length])}</div>`);
+		}
+		$p.append($head);
+
+		// --- the employees with no wage ------------------------------------
+		if (r.unpriced && r.unpriced.length) {
+			const names = r.unpriced.map(u => u.employee_name || u.employee).join(', ');
+			$p.append($(`
+				<div class="kg-info-band kg-info-band-warn">
+					<span class="kg-info-icon">!</span>
+					<span>
+						<b>${r.unpriced.length}</b> ${__('employee(s) have no wage set and will NOT be paid this month:', [])}
+						${frappe.utils.escape_html(names)}.
+						${__('Set their Basic / HRA / Conveyance / Medical / Other on the Employee record and run payroll again — a payslip of zero for somebody who should have been paid is never created.', [])}
+					</span>
+				</div>`));
+		}
+
+		// --- the checklist -------------------------------------------------
+		$p.append(`<div class="kg-section-title">${__('Readiness')}</div>`);
+		const $checks = $('<div class="kg-checks"></div>');
+		r.checks.forEach((c) => {
+			const cls = c.ok ? 'ok' : (c.blocking ? 'block' : 'warn');
+			const icon = c.ok ? '✓' : (c.blocking ? '✕' : '!');
+			$(`<div class="kg-check kg-check-${cls}">
+				<span class="kg-check-icon">${icon}</span>
+				<div class="kg-check-body">
+					<div class="kg-check-label">${frappe.utils.escape_html(c.label)}</div>
+					<div class="kg-check-detail">${frappe.utils.escape_html(c.detail || '')}</div>
+				</div>
+			</div>`).appendTo($checks);
+		});
+		$p.append($checks);
+
+		// --- the actions ---------------------------------------------------
+		const $bar = $('<div class="kg-bar"></div>');
+		$(`<button class="btn btn-sm btn-default">${__('Prepare payroll setup')}</button>`)
+			.on('click', do_prepare_payroll).appendTo($bar);
+		if (r.ready) {
+			$(`<button class="btn btn-sm btn-default">${__('Dry run')}</button>`)
+				.on('click', do_payroll_dry_run).appendTo($bar);
+			$(`<button class="btn btn-sm btn-primary">${__('Create draft salary slips')}</button>`)
+				.on('click', do_create_slips).appendTo($bar);
+		}
+		$p.append($bar);
+		$p.append(`<div class="kg-muted">${__('A dry run builds every payslip, checks it against the engine and then rolls it all back — you see the real HRMS numbers and nothing is saved.')}</div>`);
+
+		// --- the reconciliation --------------------------------------------
+		if (!cmp.rows.length) {
+			$p.append(`<div class="kg-empty">${__('No salary slips have been created for this month yet.')}</div>`);
+			return;
+		}
+		$p.append(`<div class="kg-section-title">${__('Payslips vs the payroll engine')}</div>`);
+		if (cmp.problems) {
+			$p.append($(`
+				<div class="kg-info-band kg-info-band-warn">
+					<span class="kg-info-icon">!</span>
+					<span><b>${cmp.problems}</b> ${__('payslip(s) do NOT agree with the engine. Do not submit them — they must be regenerated.', [])}</span>
+				</div>`));
+		}
+		const $t = $(`<table class="table kg-table"><thead><tr>
+			<th>${__('Employee')}</th><th>${__('Payslip')}</th>
+			<th class="r">${__('Gross (slip)')}</th><th class="r">${__('Gross (engine)')}</th>
+			<th class="r">${__('Net (slip)')}</th><th class="r">${__('Net (engine)')}</th>
+			<th>${__('Status')}</th>
+		</tr></thead><tbody></tbody></table>`);
+		const $b = $t.find('tbody');
+		cmp.rows.forEach((row) => {
+			const ok = !row.problems.length;
+			const $tr = $(`<tr class="${ok ? '' : 'kg-warn-row'}">
+				<td><b>${frappe.utils.escape_html(row.employee_name || row.employee)}</b>
+					<div class="kg-warn-small">${frappe.utils.escape_html(row.employee)}</div></td>
+				<td><a href="#" data-slip="${row.slip}">${frappe.utils.escape_html(row.slip)}</a></td>
+				<td class="r">${fmt(row.slip_gross)}</td>
+				<td class="r">${fmt(row.engine_gross)}</td>
+				<td class="r">${fmt(row.slip_net)}</td>
+				<td class="r">${fmt(row.engine_net)}</td>
+				<td>${ok
+					? `<span class="kg-pill kg-pill-reviewed">${__('Agrees')}</span>`
+					: `<span class="kg-pill kg-pill-anomaly">${frappe.utils.escape_html(row.problems.join('; '))}</span>`}</td>
+			</tr>`);
+			$tr.find('a[data-slip]').on('click', (e) => {
+				e.preventDefault();
+				frappe.set_route('Form', 'Salary Slip', row.slip);
+			});
+			$b.append($tr);
+		});
+		$p.append($t);
+	}
+
+	function do_prepare_payroll() {
+		call('kreativ_attendance.attendance.api_ui.payroll_prepare',
+			{ year: state.year, month: state.month }, __('Preparing…'),
+			(m) => {
+				const s = m.summary || {};
+				return __('Structure {0}, holiday lists {1}, assignments {2} (created {3}, reused {4}). {5} employee(s) have no wage.',
+					[s.structure_submitted ? __('submitted') : __('not submitted'),
+					 s.holiday_assignments_created || 0,
+					 s.assignments_submitted || 0,
+					 s.assignments_created || 0,
+					 s.assignments_reused || 0,
+					 s.no_wage_data || 0]);
+			});
+	}
+
+	function do_payroll_dry_run() {
+		call('kreativ_attendance.attendance.api_ui.payroll_generate',
+			{ year: state.year, month: state.month, dry_run: 1 },
+			__('Running the dry run…'),
+			(m) => m.message || __('Dry run finished.'));
+	}
+
+	function do_create_slips() {
+		const unpriced = (state.payroll && state.payroll.readiness.unpriced) || [];
+		const msg = __('Create DRAFT salary slips for {0}?<br><small>Every payslip is checked against the payroll engine first. A payslip that disagrees is deleted, not kept. Nothing is submitted.</small>',
+			[label()]);
+		let extra = '';
+		if (unpriced.length) {
+			extra = '<br><br><b>' + __('{0} employee(s) will NOT be paid', [unpriced.length])
+				+ '</b> — ' + __('their wage is not set:', [])
+				+ ' ' + frappe.utils.escape_html(unpriced.map(u => u.employee_name || u.employee).join(', '));
+		}
+		frappe.confirm(msg + extra, () => {
+			call('kreativ_attendance.attendance.api_ui.payroll_generate',
+				{ year: state.year, month: state.month, dry_run: 0, allow_unpriced: unpriced.length ? 1 : 0 },
+				__('Creating the payslips…'),
+				(m) => m.message || __('Done.'));
+		});
 	}
 
 	// ======================================================================
@@ -640,11 +822,34 @@ function inject_styles() {
 	.kg-pill-draft { background: #eef1f5; color: #555; }
 	.kg-pill-reviewed { background: #e6f9ed; color: #157a2b; }
 	.kg-pill-locked { background: #e6eef9; color: #1a4d8f; }
+	.kg-pill-anomaly { background: #ffe6e6; color: #b30000; }
 	.kg-total td { border-top: 2px solid var(--border-color, #ddd); background: #fafbfc; }
 	.kg-bar { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
 	.kg-empty { padding: 40px; text-align: center; color: var(--text-muted); font-size: 14px; }
 	.kg-muted { font-size: 12px; color: var(--text-muted); margin-top: 12px; }
 	.kg-actions { white-space: nowrap; }
+	.kg-warn-small { font-size: 11px; color: var(--text-muted); }
+	.kg-payroll-head { padding: 16px 18px; border-radius: 8px; margin-bottom: 14px; }
+	.kg-payroll-ready { background: #f2fbf4; border: 1px solid #b7ebc4; }
+	.kg-payroll-blocked { background: #fff5f5; border: 1px solid #ffc9c9; }
+	.kg-payroll-headline { font-size: 17px; font-weight: 600; }
+	.kg-payroll-sub { font-size: 13px; color: var(--text-muted); margin-top: 3px; }
+	.kg-info-band-warn { background: #fff8e1; border-color: #ffe082; color: #6b5200; }
+	.kg-info-band-warn .kg-info-icon { background: #ff9b00; }
+	.kg-checks { display: flex; flex-direction: column; gap: 2px; margin-bottom: 14px; }
+	.kg-check { display: flex; gap: 12px; align-items: flex-start; padding: 10px 12px;
+		border-radius: 8px; border-left: 3px solid transparent; }
+	.kg-check-ok { background: #f7fbf8; border-left-color: #29cd41; }
+	.kg-check-block { background: #fff5f5; border-left-color: #ff4d4d; }
+	.kg-check-warn { background: #fffaf2; border-left-color: #ff9b00; }
+	.kg-check-icon { flex: 0 0 20px; width: 20px; height: 20px; border-radius: 50%;
+		color: #fff; font-size: 12px; font-weight: 700; display: flex;
+		align-items: center; justify-content: center; margin-top: 1px; }
+	.kg-check-ok .kg-check-icon { background: #29cd41; }
+	.kg-check-block .kg-check-icon { background: #ff4d4d; }
+	.kg-check-warn .kg-check-icon { background: #ff9b00; }
+	.kg-check-label { font-size: 13px; font-weight: 600; }
+	.kg-check-detail { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
 	`;
 	$('<style id="kg-console-styles"></style>').text(css).appendTo(document.head);
 }

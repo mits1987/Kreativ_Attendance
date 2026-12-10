@@ -479,6 +479,104 @@ def clear_bonus(year: int = None, month: int = None, employee: str = None) -> di
 
 
 # ---------------------------------------------------------------------------
+# Payroll — readiness, draft slips and reconciliation
+# ---------------------------------------------------------------------------
+
+@frappe.whitelist()
+def payroll_readiness(year: int = None, month: int = None,
+                      allow_unpriced: int = 0) -> dict:
+    """The checklist that has to be clear before payslips can be generated.
+
+    Every item says whether it BLOCKS and what to do about it, so the console
+    can say "fix this" instead of just "not ready".
+    """
+    frappe.only_for(ALLOWED_ROLES)
+    if not year or not month:
+        frappe.throw(_("Both year and month are required"))
+
+    from kreativ_attendance.attendance.payroll_go_live import readiness
+
+    return readiness(int(year), int(month),
+                     allow_unpriced=bool(int(allow_unpriced or 0)))
+
+
+@frappe.whitelist()
+def payroll_generate(year: int = None, month: int = None,
+                     dry_run: int = 0, allow_unpriced: int = 0) -> dict:
+    """Create DRAFT Salary Slips for the reviewed month.
+
+    `dry_run=1` builds every slip, reconciles it against the engine and then
+    rolls the whole thing back — the operator sees the REAL HRMS numbers
+    without anything being left on the site.
+
+    `allow_unpriced=1` pays the month for the employees whose wage is set and
+    leaves the others unpaid. It is never the default.
+
+    A slip that does not reconcile with the engine is deleted, not kept.
+    """
+    frappe.only_for(ALLOWED_ROLES)
+    if not year or not month:
+        frappe.throw(_("Both year and month are required"))
+
+    from kreativ_attendance.attendance.payroll_go_live import create_salary_slips
+
+    return create_salary_slips(
+        int(year), int(month),
+        dry_run=bool(int(dry_run or 0)),
+        allow_unpriced=bool(int(allow_unpriced or 0)),
+    )
+
+
+@frappe.whitelist()
+def payroll_reconcile(year: int = None, month: int = None) -> dict:
+    """Line-by-line comparison of the preview and the slips that exist."""
+    frappe.only_for(ALLOWED_ROLES)
+    if not year or not month:
+        frappe.throw(_("Both year and month are required"))
+
+    from kreativ_attendance.attendance.payroll_go_live import reconcile
+
+    return reconcile(int(year), int(month))
+
+
+@frappe.whitelist()
+def payroll_prepare(year: int = None, month: int = None) -> dict:
+    """Submit the Salary Structure and create the missing Salary Structure
+    Assignments for the month.
+
+    This is the mechanical part of the cutover. It refuses to guess: an
+    employee with no wage data gets no assignment and is reported.
+    """
+    frappe.only_for(ALLOWED_ROLES)
+
+    from kreativ_attendance.attendance.payroll_setup import prepare_all
+
+    result = prepare_all(int(year) if year else None,
+                         int(month) if month else None)
+    frappe.db.commit()
+    return result
+
+
+@frappe.whitelist()
+def payroll_status(year: int = None, month: int = None,
+                   allow_unpriced: int = 0) -> dict:
+    """Everything the Payroll tab needs, in one round trip."""
+    frappe.only_for(ALLOWED_ROLES)
+    if not year or not month:
+        frappe.throw(_("Both year and month are required"))
+    year, month = int(year), int(month)
+
+    from kreativ_attendance.attendance.payroll_go_live import readiness, reconcile
+
+    allow = bool(int(allow_unpriced or 0))
+    state = readiness(year, month, allow_unpriced=allow)
+    comparison = reconcile(year, month) if state["ready"] else {
+        "rows": [], "slips": 0, "missing_slips": [], "problems": 0,
+    }
+    return {"readiness": state, "reconcile": comparison}
+
+
+# ---------------------------------------------------------------------------
 # Daily check-in view
 # ---------------------------------------------------------------------------
 

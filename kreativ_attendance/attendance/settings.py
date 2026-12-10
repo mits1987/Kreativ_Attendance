@@ -42,6 +42,11 @@ _DEFAULTS = {
     "lwf_applicable": 1,
     "lwf_amount": 6.0,
     "lwf_months": "6,12",
+    # Statutory ceilings. See attendance/statutory.py for the full rule.
+    "pf_wage_ceiling": 25000.0,
+    "pf_wage_ceiling_previous": 15000.0,
+    "esi_wage_ceiling": 21000.0,
+    "esi_wage_ceiling_pwd": 25000.0,
     "monthly_auto_close": 1,
     "close_day": 2,
     "close_hour": 10,
@@ -107,6 +112,66 @@ def lwf_amount() -> float:
 def lwf_months() -> str:
     """Comma-separated month numbers in which LWF is deducted, e.g. "6,12"."""
     return str(get("lwf_months", "6,12") or "")
+
+
+# ---------------------------------------------------------------------------
+# Statutory ceilings
+# ---------------------------------------------------------------------------
+
+def _statutory_value(key, default):
+    """A statutory ceiling.
+
+    A stored 0 means "not set", not "zero": a zero wage ceiling is not a legal
+    value and would silently take the whole deduction away. The value is
+    cast to 0 by Frappe when the field has never been written to (a Currency
+    field with no row in tabSingles reads back as 0), so an unset setting
+    must fall back to the statutory default rather than be taken literally.
+    """
+    value = get(key, None)
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return value if value > 0 else float(default)
+
+
+def pf_wage_ceiling() -> float:
+    """The current PF wage ceiling (Rs 25,000 from 17 Sep 2026)."""
+    from kreativ_attendance.attendance.statutory import PF_WAGE_CEILING
+
+    return _statutory_value("pf_wage_ceiling", PF_WAGE_CEILING)
+
+
+def pf_wage_ceiling_previous() -> float:
+    """The PF wage ceiling before 17 Sep 2026 (Rs 15,000)."""
+    from kreativ_attendance.attendance.statutory import PF_WAGE_CEILING_PREVIOUS
+
+    return _statutory_value("pf_wage_ceiling_previous", PF_WAGE_CEILING_PREVIOUS)
+
+
+def esi_wage_ceiling() -> float:
+    """The ESI coverage ceiling (Rs 21,000)."""
+    from kreativ_attendance.attendance.statutory import ESI_WAGE_CEILING
+
+    return _statutory_value("esi_wage_ceiling", ESI_WAGE_CEILING)
+
+
+def esi_wage_ceiling_pwd() -> float:
+    """The ESI coverage ceiling for a person with disability (Rs 25,000)."""
+    from kreativ_attendance.attendance.statutory import ESI_WAGE_CEILING_PWD
+
+    return _statutory_value("esi_wage_ceiling_pwd", ESI_WAGE_CEILING_PWD)
+
+
+def statutory_settings() -> dict:
+    """Every statutory value in one dict — used by the preview, the Salary
+    Slip cross-check and the formula sync patch, so they cannot disagree."""
+    return {
+        "pf_wage_ceiling": pf_wage_ceiling(),
+        "pf_wage_ceiling_previous": pf_wage_ceiling_previous(),
+        "esi_wage_ceiling": esi_wage_ceiling(),
+        "esi_wage_ceiling_pwd": esi_wage_ceiling_pwd(),
+    }
 
 
 def set_state(period: str, status: str):
