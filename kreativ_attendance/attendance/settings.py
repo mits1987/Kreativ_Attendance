@@ -54,6 +54,10 @@ _DEFAULTS = {
     "auto_submit_payroll": 0,
     "notify_admin": 1,
     "admin_whatsapp": "",
+    # Device-ledger reconciliation — the self-healing half of the ZKTeco sync.
+    # See attendance/zkteco_reconcile.py.
+    "zkteco_reconcile_enabled": 1,
+    "zkteco_reconcile_days": 30,
 }
 
 

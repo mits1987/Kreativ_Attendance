@@ -257,6 +257,10 @@ def month_issue_rows(year: int = None, month: int = None) -> list:
 
 def _advice_for(reason: str, status: str) -> str:
     reason = (reason or "").lower()
+    if "missing_checkin" in reason:
+        return _("The employee punched OUT but never punched IN, so the hours of "
+                 "that shift are not in the payroll. Add the missing IN punch "
+                 "if they did work, or confirm they did not.")
     if "missing_checkout" in reason or status == "Missing Check-Out":
         return _("The employee punched IN but never punched OUT. Add the missing "
                  "OUT punch, or delete the stray IN if they never worked.")
@@ -574,6 +578,61 @@ def payroll_status(year: int = None, month: int = None,
         "rows": [], "slips": 0, "missing_slips": [], "problems": 0,
     }
     return {"readiness": state, "reconcile": comparison}
+
+
+# ---------------------------------------------------------------------------
+# Device ledger reconciliation
+# ---------------------------------------------------------------------------
+
+@frappe.whitelist()
+def zkteco_reconcile(days: int = None, dry_run: int = 0) -> dict:
+    """Heal punches the 5-minute sync dropped.
+
+    Reads the device's own transaction ledger back over a rolling window and
+    compares it to Frappe by TRANSACTION ID. A punch that never reached
+    Frappe is inserted and the employee-month is rebuilt.
+
+    A punch whose time the DEVICE has edited is reported, never applied -
+    it can change pay, so it is a human decision.
+
+    `dry_run=1` reports what would happen and writes nothing.
+    """
+    frappe.only_for(ALLOWED_ROLES)
+
+    from kreativ_attendance.attendance import settings as kg_settings
+    from kreativ_attendance.attendance.zkteco_reconcile import (
+        DEFAULT_WINDOW_DAYS,
+        reconcile_device_ledger,
+    )
+
+    window = int(days or kg_settings.get("zkteco_reconcile_days", DEFAULT_WINDOW_DAYS)
+                  or DEFAULT_WINDOW_DAYS)
+    result = reconcile_device_ledger(days=window, dry_run=bool(int(dry_run or 0)))
+    frappe.db.commit()
+    return _jsonable_reconcile(result)
+
+
+@frappe.whitelist()
+def zkteco_reconcile_status() -> dict:
+    """What the last daily sweep did."""
+    frappe.only_for(ALLOWED_ROLES)
+
+    report = frappe.cache().get_value("zkteco_reconcile_last_report")
+    return {"has_run": bool(report), "report": report}
+
+
+def _jsonable_reconcile(report):
+    """Make the reconcile report safe to send to the browser."""
+    def convert(value):
+        if isinstance(value, dict):
+            return {k: convert(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [convert(v) for v in value]
+        if hasattr(value, "isoformat"):
+            return value.isoformat(sep=" ")
+        return value
+
+    return convert(report)
 
 
 # ---------------------------------------------------------------------------

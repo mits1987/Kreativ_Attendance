@@ -222,19 +222,33 @@ class KGSalarySlip(SalarySlip):
     def _kg_guard_stale(self, summary):
         """Refuse a payslip built from a summary that no longer matches the shifts."""
         stale = _stale_hours(summary)
-        if stale is None:
-            return
-        live_hours, stored_hours = stale
-        frappe.throw(
-            "The Monthly Attendance Summary for {0} / {1} is out of date: it "
-            "records {2} hours but the shift table now holds {3} hours.\n\n"
-            "Rebuild the month (Attendance Month Console -> Recalculate, then "
-            "Build Pay Days) and review it again before running payroll. "
-            "A payslip must not be built from stale attendance figures."
-            .format(summary.employee, summary.period,
-                    round(stored_hours, 2), round(live_hours, 2)),
-            title="Attendance summary is stale",
-        )
+        if stale is not None:
+            live_hours, stored_hours = stale
+            frappe.throw(
+                "The Monthly Attendance Summary for {0} / {1} is out of date: it "
+                "records {2} hours but the shift table now holds {3} hours.\n\n"
+                "Rebuild the month (Attendance Month Console -> Recalculate, then "
+                "Build Pay Days) and review it again before running payroll. "
+                "A payslip must not be built from stale attendance figures."
+                .format(summary.employee, summary.period,
+                        round(stored_hours, 2), round(live_hours, 2)),
+                title="Attendance summary is stale",
+            )
+
+        # The hours can be perfectly consistent while the MONEY is not: the
+        # summary stores the wage and the standard hours it used, and the
+        # slip takes its overtime from the stored amount.
+        reason = _stale_pay_inputs(summary)
+        if reason:
+            frappe.throw(
+                "The Monthly Attendance Summary for {0} / {1} was built with "
+                "figures that no longer match the employee record: {2}.\n\n"
+                "Rebuild the month (Attendance Month Console -> Build Pay Days) "
+                "and review it again before running payroll. A payslip must not "
+                "be built from a wage that has changed since the month was built."
+                .format(summary.employee, summary.period, reason),
+                title="Attendance summary is stale",
+            )
 
     def _kg_guard_lwp(self, summary):
         """Refuse to pay an approved Leave Without Pay day.
@@ -320,6 +334,18 @@ class KGSalarySlip(SalarySlip):
         return frappe.get_doc("KG Monthly Attendance Summary", name)
 
 
+def _summary_period(summary):
+    """(year, month) for a summary row, or (0, 0) when it has no period.
+
+    `frappe._dict` returns None for a missing key instead of raising, so a
+    caller that forgot to load `period_year` used to make every staleness
+    check quietly answer "not stale". That is how a guard stays broken for
+    months without anybody noticing.
+    """
+    return (int(summary.get("period_year") or 0),
+            int(summary.get("period_month") or 0))
+
+
 def _stale_hours(summary):
     """Return (live_hours, stored_hours) when the summary is stale, else None.
 
@@ -327,8 +353,7 @@ def _stale_hours(summary):
     number of worked hours the summary recorded. The tolerance is half an
     hour, which absorbs rounding in the stored Float columns.
     """
-    year = int(summary.period_year or 0)
-    month = int(summary.period_month or 0)
+    year, month = _summary_period(summary)
     if not year or not month:
         return None
 
@@ -344,8 +369,110 @@ def _stale_hours(summary):
         (summary.employee, start, end),
     )
     live_hours = float(live[0][0] or 0) / 3600.0
-    stored_hours = float(summary.total_hours or 0)
+    stored_hours = float(summary.get("total_hours") or 0)
 
     if abs(live_hours - stored_hours) > 0.51:
         return live_hours, stored_hours
     return None
+
+
+def _stale_pay_inputs(summary, std_map=None, std_default=None):
+    """Return a reason string when the summary's PAY INPUTS are out of date.
+
+    The Monthly Attendance Summary stores three figures that are DERIVED from
+    the Employee record at build time:
+
+        rate_of_wages   the employee's wage - the divisor of the overtime rate
+        standard_hours  Employee.working_hours - the overtime threshold
+        ot_amount       ot_hours * (rate_of_wages / (wd * standard_hours))
+
+    If the Employee's wage or working_hours is edited AFTER the summary was
+    built, those stored figures no longer describe the employee. The slip
+    takes its overtime from the STORED ot_amount, so the slip is built on the
+    old wage and the employee is underpaid (or overpaid) without anybody
+    noticing. The hours-only staleness check could not see this: the shift
+    table was perfectly consistent, the money was not.
+
+    Real case (November 2026, found 2026-12-10): three employees entered their
+    wage and working_hours at 09:57 on 10 Dec; the November summary had been
+    built at 16:15 on 9 Dec. Their stored ot_amount was Rs 0 and their
+    standard_hours was 8 instead of 12. Rs 19,675 of overtime, gone.
+
+    Returns None when the summary is current, otherwise a short reason.
+    """
+    year, month = _summary_period(summary)
+    if not year or not month:
+        return None
+
+    from datetime import date
+
+    from kreativ_attendance.attendance.payroll_math import compute_overtime_amount
+    from kreativ_attendance.attendance.summary import (
+        get_rate_of_wages,
+        get_standard_hours_map,
+    )
+
+    if std_map is None:
+        std_map, std_default = get_standard_hours_map()
+
+    period_start = date(year, month, 1)
+    period_end = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+    on_date = frappe.utils.add_days(period_end, -1)
+
+    live_std, live_source = std_map.get(
+        summary.employee, (std_default, "Settings default")
+    )
+    stored_std = float(summary.get("standard_hours") or 0)
+    if abs(stored_std - float(live_std)) > 0.001:
+        return ("standard hours changed from {0:g} to {1:g} ({2})".format(
+            stored_std, float(live_std), live_source))
+
+    live_rate = float(get_rate_of_wages(summary.employee, on_date) or 0)
+    stored_rate = float(summary.get("rate_of_wages") or 0)
+    if abs(stored_rate - live_rate) > 0.01:
+        return "rate of wages changed from Rs {0:,.0f} to Rs {1:,.0f}".format(
+            stored_rate, live_rate)
+
+    live_ot = compute_overtime_amount(
+        float(summary.get("ot_hours") or 0), live_rate,
+        float(summary.get("wd") or 0), float(live_std),
+    )
+    stored_ot = float(summary.get("ot_amount") or 0)
+    if abs(live_ot - stored_ot) > 1:
+        return "overtime amount is Rs {0:,.0f} but should be Rs {1:,.0f}".format(
+            stored_ot, live_ot)
+
+    return None
+
+
+def _stale_pay_input_map(summaries):
+    """{employee: reason} for every summary whose pay inputs are out of date.
+
+    The standard-hours map is loaded once for the whole batch, not once per
+    employee - the readiness check runs on every screen refresh.
+
+    A row that CANNOT be checked is reported as a problem rather than
+    skipped. A guard that quietly passes the rows it failed to look at is
+    not a guard.
+    """
+    from kreativ_attendance.attendance.summary import get_standard_hours_map
+
+    std_map, std_default = get_standard_hours_map()
+    out = {}
+    for s in summaries:
+        year, month = _summary_period(s)
+        if not year or not month:
+            out[s.employee] = "the summary row has no period, so it cannot be checked"
+            continue
+        try:
+            reason = _stale_pay_inputs(s, std_map, std_default)
+        except Exception:
+            frappe.log_error(
+                title="KG Attendance: could not check a summary row for stale pay inputs",
+                message=frappe.get_traceback(),
+            )
+            out[s.employee] = "the summary row could not be checked against the employee record"
+            continue
+        if reason:
+            out[s.employee] = reason
+    return out

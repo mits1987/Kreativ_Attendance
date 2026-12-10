@@ -58,6 +58,26 @@ def pair_checkins(
         if not sorted_checkins:
             return paired, anomalies
 
+    def emit_pair(in_rec, out_rec, next_i):
+        """Record one IN -> OUT shift. Returns the next index to process."""
+        check_in = in_rec["time"]
+        check_out = out_rec["time"]
+
+        # Only include if IN is in target month (matches user's `if check_in.month == process_month`)
+        if check_in.year == period_year and check_in.month == period_month:
+            total_seconds = int((check_out - check_in).total_seconds())
+            overtime_seconds = max(0, total_seconds - standard_seconds)
+            paired.append({
+                "check_in_time": check_in,
+                "check_out_time": check_out,
+                "check_in_name": in_rec.get("checkin_name"),
+                "check_out_name": out_rec.get("checkin_name"),
+                "total_seconds": total_seconds,
+                "overtime_seconds": overtime_seconds,
+                "shift_date": check_in.date(),
+            })
+        return next_i
+
     # pair alternately
     i = 0
     while i < len(sorted_checkins) - 1:
@@ -69,7 +89,7 @@ def pair_checkins(
             anomalies.append({
                 "time": cur["time"],
                 "log_type": cur["log_type"],
-                "log_type_raw": cur["log_type_raw"],
+                "log_type_raw": cur.get("log_type_raw"),
                 "reason": "break_punch_orig",
                 "checkin_name": cur.get("checkin_name"),
             })
@@ -80,7 +100,7 @@ def pair_checkins(
             anomalies.append({
                 "time": nxt["time"],
                 "log_type": nxt["log_type"],
-                "log_type_raw": nxt["log_type_raw"],
+                "log_type_raw": nxt.get("log_type_raw"),
                 "reason": "break_punch_next",
                 "checkin_name": nxt.get("checkin_name"),
             })
@@ -88,32 +108,55 @@ def pair_checkins(
             continue
 
         if cur["log_type"] == "IN" and nxt["log_type"] == "OUT":
-            check_in = cur["time"]
-            check_out = nxt["time"]
+            i = emit_pair(cur, nxt, i + 2)
+            continue
 
-            # Only include if IN is in target month (matches user's `if check_in.month == process_month`)
-            if check_in.year == period_year and check_in.month == period_month:
-                total_seconds = int((check_out - check_in).total_seconds())
-                overtime_seconds = max(0, total_seconds - standard_seconds)
-                paired.append({
-                    "check_in_time": check_in,
-                    "check_out_time": check_out,
-                    "check_in_name": cur.get("checkin_name"),
-                    "check_out_name": nxt.get("checkin_name"),
-                    "total_seconds": total_seconds,
-                    "overtime_seconds": overtime_seconds,
-                    "shift_date": check_in.date(),
-                })
-            i += 2
-        else:
-            anomalies.append({
-                "time": cur["time"],
-                "log_type": cur["log_type"],
-                "log_type_raw": cur.get("log_type_raw"),
-                "reason": f"unpaired_current_{cur['log_type']}",
-                "checkin_name": cur.get("checkin_name"),
-            })
-            i += 1
+        if cur["log_type"] == "IN" and nxt["log_type"] == "IN":
+            # A REPEATED IN.
+            #
+            # The rule is "first punch in -> next punch out". An employee who
+            # punches IN twice in a row was in the building from the FIRST
+            # punch, so the shift runs from the first IN to the next OUT.
+            #
+            # The old code fell into the generic branch and dropped the first
+            # IN as an "unpaired_current_IN" anomaly, pairing only the SECOND
+            # IN with the OUT. Two things went wrong: the hours worked
+            # between the two punches were lost, and a false
+            # "missing_checkout" anomaly was raised on a day the employee had
+            # actually punched in and out.
+            #
+            # Real case: 2026-12-07, IN 09:20:10, IN 14:53:58, OUT 18:33:32
+            # -> 3:39 credited instead of 9:13, plus a false anomaly.
+            j = i + 1
+            clean = True
+            while j < len(sorted_checkins) and sorted_checkins[j]["log_type"] == "IN":
+                raw = sorted_checkins[j].get("log_type_raw") or ""
+                if "break" in raw.lower():
+                    clean = False
+                    break
+                j += 1
+
+            if clean and j < len(sorted_checkins) and sorted_checkins[j]["log_type"] == "OUT":
+                i = emit_pair(cur, sorted_checkins[j], j + 1)
+                continue
+
+            if clean:
+                # No OUT follows the run of INs: only the LAST IN is the
+                # unpaired one. Leave it to the "last unpaired record" block.
+                i = j - 1
+                continue
+
+            # A break punch sits inside the run of INs — do not pair across
+            # it. Fall back to the generic handling below.
+
+        anomalies.append({
+            "time": cur["time"],
+            "log_type": cur["log_type"],
+            "log_type_raw": cur.get("log_type_raw"),
+            "reason": f"unpaired_current_{cur['log_type']}",
+            "checkin_name": cur.get("checkin_name"),
+        })
+        i += 1
 
     # Last unpaired record
     if i < len(sorted_checkins):

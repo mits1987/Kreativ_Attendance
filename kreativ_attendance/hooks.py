@@ -80,6 +80,13 @@ scheduler_events = {
         "*/5 * * * *": [
             "kreativ_attendance.attendance.zkteco_sync.scheduled_sync",
         ],
+        # The self-healing sweep: reads the device's transaction ledger back
+        # over a rolling window and heals punches the 5-minute sync dropped.
+        # 07:00 daily, so a punch lost during the month is healed well before
+        # the close on the 2nd of the following month at 10:00.
+        "0 7 * * *": [
+            "kreativ_attendance.attendance.zkteco_reconcile.scheduled_reconcile",
+        ],
     },
     "hourly": [
         "kreativ_attendance.attendance.monthly.scheduled_monthly_close",

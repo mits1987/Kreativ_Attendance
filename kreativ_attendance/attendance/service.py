@@ -185,13 +185,32 @@ def has_active_lock(employee: str, year: int, month: int) -> bool:
 
 
 def _map_anomaly_reason(reason: str) -> str:
-    """Map internal pairing reason -> doctype Anomaly Reason select values."""
+    """Map internal pairing reason -> doctype Anomaly Reason select values.
+
+    The pairing reason carries the DIRECTION of the unpaired punch
+    (`unpaired_current_OUT`, `unpaired_final_IN`, ...), and the direction
+    decides what HR has to do:
+
+      * an IN with no OUT -> missing CHECK-OUT. The shift ran, the exit
+        punch was lost.
+      * an OUT with no IN -> missing CHECK-IN. The employee worked and
+        punched out, but their entry punch was never recorded, so the
+        hours of that shift are NOT in the payroll.
+
+    Collapsing both into "missing_checkout" told HR to look for an OUT
+    punch that was already there. A night-shift worker who forgot to
+    punch IN was told to add a checkout - which would invent work that
+    never happened.
+    """
     r = reason.lower()
     if "break" in r:
         return "break_punch"
     if "carryover" in r:
         return "previous_month_carryover"
     if "unpaired" in r or "missing" in r:
+        # The reason ends with the log type of the punch that has no pair.
+        if r.endswith("_out") or "_out" in r.split("unpaired")[-1]:
+            return "missing_checkin"
         return "missing_checkout"
     return ""
 

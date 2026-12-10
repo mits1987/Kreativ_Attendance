@@ -12,3 +12,4 @@ kreativ_attendance.patches.v16_0.fix_employee_user_roles
 [post_model_sync]
 kreativ_attendance.patches.v16_0.seed_statutory_settings
 kreativ_attendance.patches.v16_0.prepare_payroll_setup
+kreativ_attendance.patches.v16_0.seed_reconcile_settings

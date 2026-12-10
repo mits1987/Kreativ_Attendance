@@ -260,11 +260,28 @@
       "description": "Digits with country code, e.g. 919876543210. Leave blank to use the notification platform default."
     },
     {
+      "fieldname": "reconcile_section",
+      "fieldtype": "Section Break",
+      "label": "Device Ledger Reconciliation"
+    },
+    {
+      "fieldname": "zkteco_reconcile_enabled",
+      "fieldtype": "Check",
+      "default": "1",
+      "label": "Reconcile the Device Ledger Daily"
+    },
+    {
+      "fieldname": "zkteco_reconcile_days",
+      "fieldtype": "Int",
+      "default": "30",
+      "label": "Reconciliation Window (days)",
+      "description": "How far back the daily sweep reads the device's transaction ledger. A dropped punch is healed inside this window, so it must cover at least one payroll month."
+    },
+    {
       "fieldname": "state_section",
       "fieldtype": "Section Break",
       "label": "Last Run"
-    },
-    {
+    },    {
       "fieldname": "last_closed_period",
       "fieldtype": "Data",
       "read_only": 1,

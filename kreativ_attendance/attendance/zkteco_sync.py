@@ -187,7 +187,8 @@ def get_jwt_token():
         frappe.throw(_("Could not authenticate with ZKTeco server: {0}").format(str(e)))
 
 
-def fetch_zkteco_transactions(cfg, start_time, end_time, token=None, token_type="Token"):
+def fetch_zkteco_transactions(cfg, start_time, end_time, token=None, token_type="Token",
+                              raise_on_error=False):
     """Fetch transactions from EasyTime Pro API with pagination.
 
     The JWT can expire in the middle of a long pagination walk. A 401 there
@@ -195,6 +196,11 @@ def fetch_zkteco_transactions(cfg, start_time, end_time, token=None, token_type=
     then treated as "nothing to import" - the punches were silently skipped
     until the lookback window came round again. On a 401 the cached token is
     dropped, a new one is fetched and the same page is retried.
+
+    `raise_on_error=True` re-raises instead of returning an empty list. An
+    empty list and a failed fetch look identical to the caller, and "the
+    device has no punches" and "the device is unreachable" must never be
+    confused - the reconciler uses this to tell them apart.
     """
     server_ip = cfg.server_ip
     server_port = cfg.server_port
@@ -240,13 +246,18 @@ def fetch_zkteco_transactions(cfg, start_time, end_time, token=None, token_type=
             if isinstance(data, dict) and "data" in data:
                 records = data["data"]
                 all_transactions.extend(records)
-                if not data.get("next") or len(records) < page_size:
+                # Stop on the server's own "no more pages" signal. Breaking on
+                # `len(records) < page_size` instead would silently drop every
+                # row past the first page whenever the server caps the page
+                # size below what we asked for - which is exactly how punches
+                # go missing without anybody noticing.
+                if not data.get("next"):
                     break
                 page += 1
             elif isinstance(data, dict) and "results" in data:
                 records = data["results"]
                 all_transactions.extend(records)
-                if len(records) < page_size:
+                if not data.get("next"):
                     break
                 page += 1
             elif isinstance(data, list):
@@ -258,6 +269,8 @@ def fetch_zkteco_transactions(cfg, start_time, end_time, token=None, token_type=
 
     except Exception as e:
         frappe.log_error(f"Failed to fetch ZKTeco transactions: {str(e)}", "ZKTeco API Error")
+        if raise_on_error:
+            raise
         return []
 
 
@@ -691,7 +704,14 @@ def sync_zkteco_transactions():
             return
         token, token_type = token_result
 
-        transactions = fetch_zkteco_transactions(cfg, lookback_start, current_time, token, token_type)
+        # `raise_on_error=True` matters here. The fetch used to swallow a
+        # device outage and return an empty list, and an empty list is
+        # indistinguishable from "the device has no punches" - so a dead
+        # device RESET the failure streak and the circuit breaker never
+        # tripped. A failed read now counts as a failure.
+        transactions = fetch_zkteco_transactions(
+            cfg, lookback_start, current_time, token, token_type, raise_on_error=True
+        )
 
         if transactions:
             new_count = 0
@@ -732,7 +752,10 @@ def sync_zkteco_transactions():
         data = frappe.cache().get_value(ZKTECO_FAILURE_CACHE_KEY) or {}
         streak = data.get("streak", 0) if isinstance(data, dict) else data
         frappe.log_error(
-            f"ZKTeco sync failed (streak: {streak}): {str(e)}", "ZKTeco Sync Fatal Error"
+            f"ZKTeco sync failed (streak: {streak}): {str(e)}. "
+            f"last_sync was NOT advanced, so the same window is read again "
+            f"on the next run.",
+            "ZKTeco Sync Fatal Error"
         )
 
 

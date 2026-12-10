@@ -250,7 +250,10 @@ def preview_payroll(year: int = None, month: int = None) -> dict:
     summaries = frappe.get_all(
         "KG Monthly Attendance Summary",
         filters={"period_year": year, "period_month": month},
+        # `period_year` / `period_month` are needed by the staleness check -
+        # without them it answered "not stale" for every row.
         fields=["name", "employee", "employee_name", "pd", "wo", "ph", "pay_days",
+                "period_year", "period_month",
                 "ot_hours", "ot_amount", "standard_hours", "total_hours",
                 "wd", "rate_of_wages", "anomaly_count", "days_in_month",
                 "bonus_amount"],
@@ -381,9 +384,21 @@ def _production_bonus_map(employees, year: int, month: int) -> dict:
 
 
 def _is_stale(summary) -> bool:
-    """True when the shift table no longer matches the summary's hours."""
-    from kreativ_attendance.attendance.salary_slip_override import _stale_hours
-    return _stale_hours(summary) is not None
+    """True when the summary no longer describes the employee's month.
+
+    Two different kinds of staleness:
+      * the hours moved - the shift table no longer produces the worked
+        hours the summary recorded;
+      * the MONEY moved - the employee's wage or working_hours was changed
+        after the summary was built, so the stored overtime amount is no
+        longer the employee's overtime.
+    """
+    from kreativ_attendance.attendance.salary_slip_override import (
+        _stale_hours,
+        _stale_pay_inputs,
+    )
+    return (_stale_hours(summary) is not None
+            or _stale_pay_inputs(summary) is not None)
 
 
 @frappe.whitelist()

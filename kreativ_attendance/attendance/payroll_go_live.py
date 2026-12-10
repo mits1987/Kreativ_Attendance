@@ -92,9 +92,13 @@ def readiness(year: int, month: int, allow_unpriced: bool = False) -> dict:
     summaries = frappe.get_all(
         "KG Monthly Attendance Summary",
         filters={"period_year": year, "period_month": month},
+        # `period_year` / `period_month` are NOT optional here: the staleness
+        # guards read them to work out which month to check. Without them
+        # every row silently answered "not stale".
         fields=["name", "employee", "employee_name", "status", "pay_days",
-                "total_hours", "wd", "rate_of_wages", "days_in_month",
-                "ot_amount", "bonus_amount"],
+                "period_year", "period_month", "total_hours", "wd",
+                "rate_of_wages", "standard_hours", "ot_hours",
+                "days_in_month", "ot_amount", "bonus_amount"],
         order_by="employee",
     )
     check("summaries_exist", "The month has attendance summaries",
@@ -114,13 +118,29 @@ def readiness(year: int, month: int, allow_unpriced: bool = False) -> dict:
               + (" ..." if len(unreviewed) > 10 else ""))
           if unreviewed else "{0} rows reviewed or locked".format(len(summaries)))
 
-    # --- The summary still matches the punches ----------------------------
-    stale = _stale_summaries(summaries)
-    check("summaries_current", "Every summary still matches the shift table",
-          not stale, True,
+    # --- The summary still matches the punches and the employee record -----
+    # Two kinds of staleness, and BOTH block:
+    #   * the hours moved - the shift table no longer produces the worked
+    #     hours the summary recorded;
+    #   * the MONEY moved - the employee's wage or working_hours was changed
+    #     after the summary was built, so the stored overtime amount is no
+    #     longer that employee's overtime.
+    stale_hours = _stale_summaries(summaries)
+    stale_pay = _stale_pay_input_map(summaries)
+    stale_employees = []
+    for s in summaries:
+        employee = s["employee"]
+        reason = stale_pay.get(employee)
+        if reason:
+            stale_employees.append("{0} ({1})".format(employee, reason))
+        elif any(h["employee"] == employee for h in stale_hours):
+            stale_employees.append("{0} (hours changed)".format(employee))
+    check("summaries_current",
+          "Every summary still matches the shift table and the employee record",
+          not stale_employees, True,
           "{0} stale row(s): {1}".format(
-              len(stale), ", ".join(s["employee"] for s in stale[:10]))
-          if stale else "no stale rows")
+              len(stale_employees), ", ".join(stale_employees[:10]))
+          if stale_employees else "no stale rows")
 
     # --- Wage data --------------------------------------------------------
     employees = _employees_for(summaries)
@@ -301,18 +321,41 @@ def _employees_for(summaries):
 
 
 def _stale_summaries(summaries):
-    """Summary rows whose hours no longer match the shift table."""
-    from kreativ_attendance.attendance.salary_slip_override import _stale_hours
+    """Summary rows whose hours no longer match the shift table.
+
+    A row we CANNOT check is returned as stale. Skipping it quietly is how
+    this guard stayed broken for months: the query that feeds it did not
+    load `period_year`, `frappe._dict` answered None for the missing key,
+    and every row looked "not stale".
+    """
+    from kreativ_attendance.attendance.salary_slip_override import (
+        _stale_hours,
+        _summary_period,
+    )
 
     stale = []
     for s in summaries:
+        year, month = _summary_period(s)
+        if not year or not month:
+            stale.append(s)
+            continue
         try:
             if _stale_hours(s) is not None:
                 stale.append(s)
         except Exception:
-            # a row without a period cannot be checked; do not block on it
-            continue
+            frappe.log_error(
+                title="KG Attendance: could not check a summary row for stale hours",
+                message=frappe.get_traceback(),
+            )
+            stale.append(s)
     return stale
+
+
+def _stale_pay_input_map(summaries):
+    """{employee: reason} for summaries whose wage/standard hours moved."""
+    from kreativ_attendance.attendance.salary_slip_override import _stale_pay_input_map
+
+    return _stale_pay_input_map(summaries)
 
 
 def _formulas_current(structure):
