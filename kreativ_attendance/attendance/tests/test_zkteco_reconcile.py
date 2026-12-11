@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 from kreativ_attendance.attendance.zkteco_reconcile import (
     classify_days,
+    classify_directions,
     classify_punches,
     _disputed_days,
     _log_type,
@@ -352,3 +353,79 @@ class TestHelpers(unittest.TestCase):
         """Same fallback the sync uses - never lose a punch."""
         assert _log_type({"punch_state": "9"}) == "IN"
         assert _log_type({}) == "IN"
+
+
+class TestClassifyDirections(unittest.TestCase):
+    """The direction check the reconciler used to be missing.
+
+    The reconciler compared TIMES by transaction id and never looked at
+    DIRECTION, so a hand-edit that flipped a punch from OUT to IN was
+    invisible to it. 54 such rows exist in the live data; one of them turned
+    HR-EMP-123's 2026-11-03 IN into an OUT and manufactured a 2-minute
+    "shift" out of a 10-hour working day.
+    """
+
+    def test_same_direction_is_not_a_mismatch(self):
+        t = tx("100", "2026-12-07 09:20:10", state="0")
+        result = classify_directions(
+            [t],
+            rows_by_tx={"100": [row("C1", "HR-EMP-8", datetime(2026, 12, 7, 9, 20, 10), "IN")]},
+        )
+        assert result == []
+
+    def test_flipped_direction_is_reported(self):
+        t = tx("101", "2026-11-03 09:07:59", state="0")
+        result = classify_directions(
+            [t],
+            rows_by_tx={"101": [row("C2", "HR-EMP-123", datetime(2026, 11, 3, 9, 7, 59), "OUT")]},
+        )
+        assert len(result) == 1
+        m = result[0]
+        assert m["tx_id"] == "101"
+        assert m["name"] == "C2"
+        assert m["employee"] == "HR-EMP-123"
+        assert m["frappe_log_type"] == "OUT"
+        assert m["device_log_type"] == "IN"
+        assert m["device_state"] == "0"
+
+    def test_row_whose_time_is_not_the_device_punch_is_skipped(self):
+        """The device re-points one id at the IN and the OUT of a day.
+
+        Comparing directions against a transaction that describes a
+        different physical punch would be meaningless.
+        """
+        t = tx("102", "2026-11-14 14:02:12", state="1")
+        result = classify_directions(
+            [t],
+            rows_by_tx={"102": [row("C3", "HR-EMP-106", datetime(2026, 11, 14, 18, 2, 12), "IN")]},
+        )
+        assert result == []
+
+    def test_transaction_id_not_in_our_rows_is_skipped(self):
+        t = tx("103", "2026-11-20 10:00:00", state="1")
+        result = classify_directions([t], rows_by_tx={})
+        assert result == []
+
+    def test_break_and_overtime_states_map_to_a_direction(self):
+        """state 2 = Break Out, state 3 = Break In - still a direction."""
+        t = tx("104", "2026-11-20 10:00:00", state="3")
+        result = classify_directions(
+            [t],
+            rows_by_tx={"104": [row("C4", "HR-EMP-9", datetime(2026, 11, 20, 10, 0, 0), "OUT")]},
+        )
+        assert len(result) == 1
+        assert result[0]["device_log_type"] == "IN"
+
+    def test_multiple_rows_under_one_id_are_each_checked(self):
+        t = tx("105", "2026-11-21 09:00:00", state="0")
+        result = classify_directions(
+            [t],
+            rows_by_tx={
+                "105": [
+                    row("C5", "HR-EMP-21", datetime(2026, 11, 21, 9, 0, 0), "IN"),
+                    row("C6", "HR-EMP-21", datetime(2026, 11, 21, 18, 0, 0), "OUT"),
+                ]
+            },
+        )
+        # only the row whose time matches the device transaction is compared
+        assert result == []

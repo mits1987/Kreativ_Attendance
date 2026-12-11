@@ -242,6 +242,72 @@ def classify_punches(transactions, rows_by_tx, rows_by_emp, employee_by_code,
     return result
 
 
+def classify_directions(transactions, rows_by_tx):
+    """Find punches whose stored DIRECTION contradicts the device. Pure.
+
+    The reconciler compares TIMES by transaction id. It never looked at
+    DIRECTION, so a hand-edit that flipped a punch from OUT to IN - or the
+    other way round - was invisible to it.
+
+    Measured 2026-12-11: 54 of the 7009 device-sourced rows carry a stored
+    `log_type` that contradicts the device's `punch_state`, and every one of
+    them was edited by hand afterwards (tabVersion shows the flip and the
+    editor). Two of them are the reason a November shift is wrong today:
+    HR-EMP-123's 2026-11-03 IN was turned into an OUT, which manufactured a
+    2-minute "shift" out of a 10-hour working day.
+
+    WHY THIS IS REPORTED AND NEVER APPLIED
+    --------------------------------------
+    The device's `punch_state` is gap-based, not semantic. Measured across the
+    whole ledger it agrees with the time of day for 93-100% of day workers
+    but only 44-60% of night workers, because a night shift sits exactly in
+    the 11-13 hour gap band where the device cannot tell IN from OUT. The
+    company also hand-corrects the device. So a disagreement here is a lead
+    for a human, not a fact.
+
+    Only rows whose TIME also matches a device transaction under the same id
+    are compared - otherwise the device transaction describes a different
+    physical punch and the comparison would be meaningless.
+    """
+    by_tx = {}
+    for tx in transactions:
+        tx_id = _tx_id(tx)
+        when = _device_time(tx)
+        if not tx_id or when is None:
+            continue
+        by_tx.setdefault(tx_id, []).append((when, tx))
+
+    mismatches = []
+    for tx_id, rows in (rows_by_tx or {}).items():
+        device_rows = by_tx.get(tx_id)
+        if not device_rows:
+            continue
+        for row in rows:
+            row_time = row["time"]
+            match = None
+            for when, tx in device_rows:
+                if abs((when - row_time).total_seconds()) < 1:
+                    match = tx
+                    break
+            if match is None:
+                # The device transaction describes a different physical punch.
+                continue
+            device_log_type = _log_type(match)
+            frappe_log_type = row.get("log_type")
+            if device_log_type and frappe_log_type and device_log_type != frappe_log_type:
+                mismatches.append({
+                    "tx_id": tx_id,
+                    "name": row["name"],
+                    "employee": row.get("employee"),
+                    "time": row_time,
+                    "frappe_log_type": frappe_log_type,
+                    "device_log_type": device_log_type,
+                    "device_state": match.get("punch_state"),
+                    "device_time": _device_time(match),
+                })
+    return mismatches
+
+
 def _load_frappe_state(start, end):
     """What Frappe currently holds.
 
@@ -449,6 +515,7 @@ def reconcile_device_ledger(days=DEFAULT_WINDOW_DAYS, dry_run=False):
         "extra_rows": [],
         "disputed_days": [],
         "day_verdicts": [],
+        "direction_mismatches": [],
         "unknown_employee": [],
         "rebuilt": [],
         "errors": [],
@@ -495,6 +562,7 @@ def reconcile_device_ledger(days=DEFAULT_WINDOW_DAYS, dry_run=False):
     report["unknown_employee"] = classified["unknown_employee"]
     report["day_verdicts"] = classify_days(transactions, rows_by_device, employee_by_code)
     report["disputed_days"] = _disputed_days(report["day_verdicts"])
+    report["direction_mismatches"] = classify_directions(transactions, rows_by_tx)
 
     if dry_run:
         report["ok"] = True
@@ -563,6 +631,7 @@ def scheduled_reconcile():
                 "time_edits": len(report.get("time_edits") or []),
                 "extra_rows": len(report.get("extra_rows") or []),
                 "disputed_days": len(report.get("disputed_days") or []),
+                "direction_mismatches": len(report.get("direction_mismatches") or []),
                 "device_silent_days": sum(
                     1 for v in (report.get("day_verdicts") or [])
                     if v.get("verdict") == "device_silent"
@@ -602,6 +671,33 @@ def scheduled_reconcile():
                     "employee-day, and its per-day ledger view is incomplete, so an "
                     "id match alone does not mean the punch matches and a missing "
                     "row is not proof that our row is wrong.\n"
+                    + "\n".join(lines)
+                ),
+            )
+        if report.get("direction_mismatches"):
+            # REPORTED ONLY. The device's punch_state is gap-based and only
+            # agrees with the time of day for 44-60% of night workers, so a
+            # disagreement is a lead for a human, not a fact. But it is a
+            # lead worth seeing: every one of the 54 mismatches found on
+            # 2026-12-11 was a hand-edit, and one of them turned a 10-hour
+            # working day into a 2-minute shift.
+            lines = []
+            for item in report["direction_mismatches"]:
+                lines.append(
+                    f"  {item['employee']} {item['time']:%Y-%m-%d %H:%M:%S}  "
+                    f"ours={item['frappe_log_type']} device={item['device_log_type']} "
+                    f"(state {item['device_state']})  {item['name']}"
+                )
+            frappe.log_error(
+                title="ZKTeco reconcile: punch direction differs from the device",
+                message=(
+                    f"{len(report['direction_mismatches'])} punch(es) whose stored IN/OUT "
+                    "contradicts the device's punch_state. NOTHING was changed "
+                    "automatically: the device's state is gap-based and is only "
+                    "reliable for about half of the night workers, so this is a "
+                    "lead for a human, not a proven error. Every mismatch found on "
+                    "2026-12-11 was a hand-edit, and flipping one changes the "
+                    "length of a shift and therefore pay.\n"
                     + "\n".join(lines)
                 ),
             )
