@@ -20,6 +20,8 @@
     "block_on_long_sessions",
     "block_on_break_punches",
     "open_shift_grace_hours",
+    "max_shift_hours",
+    "full_pay_dates",
     "deduction_section",
     "absent_deduction_enabled",
     "absent_days_per_deduction",
@@ -129,6 +131,13 @@
       "precision": "2",
       "label": "Maximum Shift Length (hours)",
       "description": "An IN punch is never paired with an OUT more than this many hours later. A longer gap means a punch is missing in between, so the pair is refused and reported as a missing check-out instead of being credited as hundreds of hours of work. The company runs shifts up to 30 hours, so leave it at 30 unless the policy changes."
+    },
+    {
+      "fieldname": "full_pay_dates",
+      "fieldtype": "Data",
+      "default": "",
+      "label": "Full Pay Dates",
+      "description": "Comma-separated dates on which a shift is paid as a FULL assigned shift (YYYY-MM-DD), e.g. 2026-11-07, 2026-11-14. On these days everyone who worked is paid the whole assigned shift, whatever the punches show, so a festival day or a lost punch cannot shorten the pay. A shift that is already longer than the assigned shift keeps its real hours."
     },
     {
       "fieldname": "deduction_section",

@@ -255,6 +255,7 @@ def preview_payroll(year: int = None, month: int = None) -> dict:
         fields=["name", "employee", "employee_name", "pd", "wo", "ph", "pay_days",
                 "period_year", "period_month", "holiday_list",
                 "ot_hours", "ot_amount", "standard_hours", "total_hours",
+                "credited_hours",
                 "wd", "rate_of_wages", "anomaly_count", "days_in_month",
                 "bonus_amount"],
         order_by="employee",

@@ -25,6 +25,7 @@
     "overtime_hours",
     "worked_seconds",
     "overtime_seconds",
+    "credited_seconds",
     "standard_hours",
     "section_break_checkins",
     "column_break_status",
@@ -158,6 +159,16 @@
       "label": "Overtime Seconds",
       "in_list_view": 0,
       "in_standard_filter": 0
+    },
+    {
+      "fieldname": "credited_seconds",
+      "fieldtype": "Int",
+      "read_only": 1,
+      "hidden": 1,
+      "label": "Credited Seconds",
+      "in_list_view": 0,
+      "in_standard_filter": 0,
+      "description": "The part of Worked Seconds that was credited by POLICY (a festival day paid as a full assigned shift) rather than actually worked. It counts towards attendance but never towards overtime: the monthly overtime baseline already assumes a full assigned shift on every working day."
     },
     {
       "default": "8",

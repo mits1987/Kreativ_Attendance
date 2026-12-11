@@ -25,6 +25,12 @@ function show_calculation(frm) {
 
 	const required = (d.wd || 0) * d.standard_hours;
 	const raw = d.standard_hours ? (d.total_hours || 0) / d.standard_hours : 0;
+	// Overtime is measured against the hours actually worked. The credited
+	// hours (a festival day paid as a full assigned shift) are policy, not
+	// work: the baseline already assumes a full assigned shift on every
+	// working day, so counting the credit again would pay for it twice.
+	const credited = d.credited_hours || 0;
+	const worked = (d.total_hours || 0) - credited;
 
 	const html = `
 		<div style="background:var(--card-bg,#fff); border:1px solid var(--border-color,#e2e2e2);
@@ -38,16 +44,21 @@ function show_calculation(frm) {
 				<tr><td style="padding:3px 0; color:var(--text-muted)">${__('Capped at working days')}</td>
 					<td style="text-align:right">${__('WD')} = ${fmt(d.wd)}</td></tr>
 				<tr style="border-top:1px solid var(--border-color,#eee)">
-					<td style="padding:6px 0"><b>${__('Pay Days')}</b> 
+					<td style="padding:6px 0"><b>${__('Pay Days')}</b>
 						<span style="color:var(--text-muted)">(${__('PD + WO + PH')})</span></td>
 					<td style="text-align:right; font-size:15px">
 						${fmt(d.pd)} + ${fmt(d.wo)} + ${fmt(d.ph)} = <b>${fmt(d.pay_days)}</b></td></tr>
 				<tr><td style="padding:3px 0; color:var(--text-muted)">${__('Required hours (WD × standard)')}</td>
 					<td style="text-align:right">${required.toFixed(2)}</td></tr>
+				${credited ? `<tr><td style="padding:3px 0; color:var(--text-muted)">${__('Less policy-credited hours (festival days)')}</td>
+					<td style="text-align:right">${fmt(credited)}</td></tr>` : ''}
 				<tr><td style="padding:3px 0; color:var(--text-muted)">${__('Overtime (hours beyond required)')}</td>
 					<td style="text-align:right">${fmt(d.ot_hours)} ${__('hrs')}
 						${d.ot_amount ? ' = ' + format_currency(d.ot_amount) : ''}</td></tr>
 			</table>
+			${credited ? `<div style="margin-top:8px; font-size:11.5px; color:var(--text-muted)">
+				${__('The credited hours were paid as full days but are not overtime: the required hours already assume a full shift on every working day.')}
+			</div>` : ''}
 			<div style="margin-top:10px; font-size:11.5px; color:var(--text-muted)">
 				${__('Salary components are prorated as: amount ÷ {0} days × {1} pay days.',
 					[fmt(d.days_in_month), fmt(d.pay_days)])}

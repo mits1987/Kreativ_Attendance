@@ -114,11 +114,20 @@ def compute_pay_days(pd, wo, ph):
     return float(pd or 0) + float(wo or 0) + float(ph or 0)
 
 
-def compute_attendance(total_hours, standard_hours, wd):
+def compute_attendance(total_hours, standard_hours, wd, ot_base_hours=None):
     """Convert monthly worked hours to present days + overtime hours.
 
     Returns {"pd": float, "ot_hours": float, "required_hours": float}.
     pd is rounded to the nearest 0.5 (the granularity used on the register).
+
+    `ot_base_hours` is the pool the overtime is measured against. It defaults
+    to `total_hours`. It is lower ONLY when part of the month was credited by
+    policy (a festival day paid as a full assigned shift): the monthly
+    baseline `wd * standard_hours` ALREADY assumes a full assigned shift on
+    every working day, so the credited hours are already paid for by the
+    baseline and must not be counted a second time as overtime. Without this
+    the festival credit silently became overtime money for employees who were
+    already at full attendance.
     """
     standard_hours = float(standard_hours or 0)
     wd = float(wd or 0)
@@ -129,7 +138,8 @@ def compute_attendance(total_hours, standard_hours, wd):
     required_hours = wd * standard_hours
     raw_days = total_hours / standard_hours
     pd = min(wd, _round(raw_days * 2.0) / 2.0)
-    ot_hours = max(0.0, total_hours - required_hours)
+    ot_base = total_hours if ot_base_hours is None else float(ot_base_hours)
+    ot_hours = max(0.0, ot_base - required_hours)
     return {"pd": pd, "ot_hours": round(ot_hours, 2), "required_hours": required_hours}
 
 

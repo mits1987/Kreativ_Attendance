@@ -120,9 +120,14 @@ def get_rate_of_wages(employee: str, on_date) -> float:
 
 
 def aggregate_hours(year: int, month: int, employee: str = None) -> dict:
-    """Return {employee: {'total_hours', 'capped_hours', 'shift_count', 'anomaly_count'}}.
+    """Return {employee: {'total_hours', 'credited_hours', 'capped_hours',
+                          'shift_count', 'anomaly_count'}}.
 
     total_hours = raw sum (used for Pay Days AND for OT amount).
+    credited_hours = the part of `total_hours` that was credited by POLICY
+        (a festival day paid as a full assigned shift). It counts towards
+        attendance but never towards overtime: the monthly overtime baseline
+        already assumes a full assigned shift on every working day.
     capped_hours = each shift capped at standard_hours. Reference only: it
         shows how much time sits above one standard day per shift, which is
         the fingerprint of a missed middle punch.
@@ -134,7 +139,7 @@ def aggregate_hours(year: int, month: int, employee: str = None) -> dict:
 
     rows = frappe.get_all(
         SHIFT_DOCTYPE, filters=filters,
-        fields=["employee", "status", "worked_seconds"],
+        fields=["employee", "status", "worked_seconds", "credited_seconds"],
     )
 
     std_map, std_default = get_standard_hours_map()
@@ -142,12 +147,13 @@ def aggregate_hours(year: int, month: int, employee: str = None) -> dict:
     out = {}
     for r in rows:
         d = out.setdefault(r["employee"], {
-            "total_hours": 0.0, "capped_hours": 0.0,
+            "total_hours": 0.0, "credited_hours": 0.0, "capped_hours": 0.0,
             "shift_count": 0, "anomaly_count": 0,
         })
         if r["status"] in WORKED_STATUSES:
             raw_secs = float(r.get("worked_seconds") or 0)
             d["total_hours"] += raw_secs / 3600.0
+            d["credited_hours"] += float(r.get("credited_seconds") or 0) / 3600.0
             std, _ = std_map.get(r["employee"], (std_default, ""))
             max_secs = float(std) * 3600.0
             d["capped_hours"] += min(raw_secs, max_secs) / 3600.0
@@ -156,6 +162,7 @@ def aggregate_hours(year: int, month: int, employee: str = None) -> dict:
             d["anomaly_count"] += 1
     for d in out.values():
         d["total_hours"] = round(d["total_hours"], 2)
+        d["credited_hours"] = round(d["credited_hours"], 2)
         d["capped_hours"] = round(d["capped_hours"], 2)
     return out
 
@@ -196,7 +203,11 @@ def build_month(year: int, month: int, employee: str = None) -> dict:
 
         cal = calendar_for_employee(emp, year, month)
         derived = compute_attendance(
-            total_hours=agg["total_hours"], standard_hours=std, wd=cal["wd"]
+            total_hours=agg["total_hours"], standard_hours=std, wd=cal["wd"],
+            # Overtime is measured against the hours actually worked. The
+            # credited festival hours fill attendance up to the baseline the
+            # overtime rule already assumes - they must not be paid twice.
+            ot_base_hours=agg["total_hours"] - agg.get("credited_hours", 0.0),
         )
         row = get_rate_of_wages(emp, on_date)
 
@@ -225,6 +236,7 @@ def build_month(year: int, month: int, employee: str = None) -> dict:
             "hours_source": source,
             "required_hours": derived["required_hours"],
             "total_hours": agg["total_hours"],
+            "credited_hours": agg.get("credited_hours", 0.0),
             "capped_hours": agg["capped_hours"],
             "shift_count": agg["shift_count"],
             "anomaly_count": agg["anomaly_count"],

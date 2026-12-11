@@ -96,7 +96,8 @@ def readiness(year: int, month: int, allow_unpriced: bool = False) -> dict:
         # guards read them to work out which month to check. Without them
         # every row silently answered "not stale".
         fields=["name", "employee", "employee_name", "status", "pay_days",
-                "period_year", "period_month", "total_hours", "wd", "wo", "ph",
+                "period_year", "period_month", "total_hours", "credited_hours",
+                "wd", "wo", "ph",
                 "holiday_list",
                 "rate_of_wages", "standard_hours", "ot_hours",
                 "days_in_month", "ot_amount", "bonus_amount"],
@@ -141,7 +142,10 @@ def readiness(year: int, month: int, allow_unpriced: bool = False) -> dict:
         elif stale_pay.get(employee):
             stale_employees.append("{0} ({1})".format(employee, stale_pay[employee]))
         elif any(h["employee"] == employee for h in stale_hours):
-            stale_employees.append("{0} (hours changed)".format(employee))
+            stale_employees.append("{0} ({1})".format(
+                employee,
+                next(h["reason"] for h in stale_hours
+                     if h["employee"] == employee)))
     check("summaries_current",
           "Every summary still matches the shift table and the employee record",
           not stale_employees, True,
@@ -334,6 +338,8 @@ def _stale_summaries(summaries):
     this guard stayed broken for months: the query that feeds it did not
     load `period_year`, `frappe._dict` answered None for the missing key,
     and every row looked "not stale".
+
+    Returns [{"employee", "reason"}].
     """
     from kreativ_attendance.attendance.salary_slip_override import (
         _stale_hours,
@@ -344,17 +350,23 @@ def _stale_summaries(summaries):
     for s in summaries:
         year, month = _summary_period(s)
         if not year or not month:
-            stale.append(s)
+            stale.append({"employee": s.get("employee"), "reason": "cannot be checked"})
             continue
         try:
-            if _stale_hours(s) is not None:
-                stale.append(s)
+            result = _stale_hours(s)
         except Exception:
             frappe.log_error(
                 title="KG Attendance: could not check a summary row for stale hours",
                 message=frappe.get_traceback(),
             )
-            stale.append(s)
+            result = True
+        if result is not None:
+            reason = "attendance hours changed"
+            if isinstance(result, tuple) and len(result) == 3:
+                live, stored, what = result
+                reason = "{0} changed ({1} -> {2})".format(
+                    what, round(stored, 2), round(live, 2))
+            stale.append({"employee": s.get("employee"), "reason": reason})
     return stale
 
 

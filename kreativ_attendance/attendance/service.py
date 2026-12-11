@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 import frappe
 from frappe.utils import get_datetime
 
+from kreativ_attendance.attendance.full_pay import credit_note, credit_shift
 from kreativ_attendance.attendance.pairing import (
     pair_checkins,
     format_hhmm,
@@ -30,6 +31,12 @@ def _max_shift_seconds() -> int:
     """The longest IN -> OUT gap that is still one shift. See pairing.py."""
     from kreativ_attendance.attendance import settings as kg_settings
     return kg_settings.max_shift_seconds()
+
+
+def _full_pay_dates() -> set:
+    """The dates on which a shift is paid as a full assigned shift."""
+    from kreativ_attendance.attendance import settings as kg_settings
+    return kg_settings.full_pay_dates()
 
 
 DOCTYPE = "KG Employee Attendance Shift"
@@ -98,6 +105,8 @@ def fetch_checkins_for_period(start: datetime, end: datetime, employee: str = No
 
 def _serialize_checkin_for_pairing(checkins):
     """Convert DB rows to format expected by pure pair_checkins()."""
+    from kreativ_attendance.attendance.full_pay import is_policy_device
+
     out = []
     for c in checkins:
         ct = c["time"]
@@ -111,6 +120,9 @@ def _serialize_checkin_for_pairing(checkins):
             "employee": c.get("employee"),
             "employee_name": c.get("employee_name"),
             "device_id": c.get("device_id"),
+            # A punch created by policy (the missing half of a festival day)
+            # is not device truth - the pairing engine counts it as no work.
+            "policy": is_policy_device(c.get("device_id")),
         })
     return out
 
@@ -150,22 +162,54 @@ def delete_existing_shifts(year: int, month: int, employee: str = None,
 
 def create_shift_record(employee, paired_shift) -> str:
     """Insert one KG Employee Attendance Shift. Returns name."""
+    total_seconds = int(paired_shift["total_seconds"])
+    standard_seconds = int(paired_shift.get("standard_seconds") or 0)
+    if not standard_seconds:
+        standard_seconds = int(round(
+            float(paired_shift.get("standard_hours") or (_default_standard_seconds() / 3600.0))
+            * 3600
+        ))
+
+    # FULL-DAY CREDIT
+    # ---------------
+    # On a full-pay date (a festival day) the company pays the whole assigned
+    # shift to everyone who worked, whatever the punches show. The credit is
+    # applied HERE, where the shift is built from the punches, so every
+    # rebuild reproduces it - the month can be recalculated as often as the
+    # device syncs and the credit never falls off.
+    #
+    # `natural_seconds` is the part of the shift that was really worked. The
+    # credit is POLICY, not work: the monthly overtime baseline already
+    # assumes a full assigned shift on every working day, so counting the
+    # credited hours as overtime would pay for the same hours twice.
+    worked_seconds, natural_seconds, overtime_seconds, credited = credit_shift(
+        total_seconds,
+        standard_seconds,
+        full_pay=bool(paired_shift.get("full_pay")),
+        policy_punch=bool(paired_shift.get("policy_punch")),
+    )
+    credited_seconds = max(0, worked_seconds - natural_seconds)
+
     doc = frappe.get_doc({
         "doctype": DOCTYPE,
         "employee": employee,
         "shift_date": paired_shift["shift_date"],
         "check_in": paired_shift["check_in_time"],
         "check_out": paired_shift.get("check_out_time"),
-        "worked_hours": format_hhmm(paired_shift["total_seconds"]),
-        "overtime_hours": format_hhmm(paired_shift["overtime_seconds"]),
-        "worked_seconds": paired_shift["total_seconds"],
-        "overtime_seconds": paired_shift["overtime_seconds"],
+        "worked_hours": format_hhmm(worked_seconds),
+        "overtime_hours": format_hhmm(overtime_seconds),
+        "worked_seconds": worked_seconds,
+        "overtime_seconds": overtime_seconds,
+        "credited_seconds": credited_seconds,
         "standard_hours": paired_shift.get("standard_hours")
                           or (_default_standard_seconds() / 3600.0),
         "check_in_record": paired_shift.get("check_in_name"),
         "check_out_record": paired_shift.get("check_out_name"),
         "status": "Paired" if paired_shift.get("check_out_time") else "Missing Check-Out",
         "anomaly_reason": "" if paired_shift.get("check_out_time") else "missing_checkout",
+        # A credited shift is not the punch record - say so on the row.
+        "manual_correction": 1 if credited else 0,
+        "verification_note": credit_note(total_seconds, standard_seconds) if credited else "",
     })
     doc.insert(ignore_permissions=True)
     return doc.name
@@ -286,7 +330,11 @@ def recalculate_period(year: int, month: int, employee: str = None) -> dict:
 
     total_paired = 0
     total_anomalies = 0
+    total_credited = 0
     emps_processed = 0
+
+    # The full-pay dates are read ONCE per rebuild, not once per shift.
+    full_pay_dates = _full_pay_dates()
 
     for emp, checkins in grouped.items():
         if emp in locked_emps:
@@ -305,6 +353,9 @@ def recalculate_period(year: int, month: int, employee: str = None) -> dict:
 
         for p in paired:
             p["standard_hours"] = standard / 3600.0
+            p["standard_seconds"] = standard
+            p["full_pay"] = str(p["shift_date"]) in full_pay_dates
+            total_credited += 1 if p["full_pay"] else 0
             create_shift_record(emp, p)
             total_paired += 1
 
@@ -379,6 +430,7 @@ def recalculate_period(year: int, month: int, employee: str = None) -> dict:
         "paired": total_paired,
         "anomalies": total_anomalies,
         "deleted": deleted,
+        "full_pay_shifts": total_credited,
         "skipped_locked": sorted(locked_emps) if not employee else [],
         "verifications_restored": verification_result.get("restored", 0),
         "verifications_dropped": verification_result.get("dropped", []),

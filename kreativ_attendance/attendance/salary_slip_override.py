@@ -223,15 +223,15 @@ class KGSalarySlip(SalarySlip):
         """Refuse a payslip built from a summary that no longer matches the shifts."""
         stale = _stale_hours(summary)
         if stale is not None:
-            live_hours, stored_hours = stale
+            live_hours, stored_hours, what = stale
             frappe.throw(
                 "The Monthly Attendance Summary for {0} / {1} is out of date: it "
-                "records {2} hours but the shift table now holds {3} hours.\n\n"
+                "records {2} {4} but the shift table now holds {3} {4}.\n\n"
                 "Rebuild the month (Attendance Month Console -> Recalculate, then "
                 "Build Pay Days) and review it again before running payroll. "
                 "A payslip must not be built from stale attendance figures."
                 .format(summary.employee, summary.period,
-                        round(stored_hours, 2), round(live_hours, 2)),
+                        round(stored_hours, 2), round(live_hours, 2), what),
                 title="Attendance summary is stale",
             )
 
@@ -364,11 +364,19 @@ def _summary_period(summary):
 
 
 def _stale_hours(summary):
-    """Return (live_hours, stored_hours) when the summary is stale, else None.
+    """Return (live, stored, what) when the summary is stale, else None.
 
     A summary is stale when the shift table no longer produces the same
     number of worked hours the summary recorded. The tolerance is half an
     hour, which absorbs rounding in the stored Float columns.
+
+    The POLICY-CREDITED hours are checked too. The worked hours can be
+    unchanged while the split between real work and credited work moves, and
+    the split decides the overtime: the overtime baseline already assumes a
+    full assigned shift on every working day, so a credit that moves into the
+    overtime pool would be paid twice.
+
+    `what` names the figure that moved, so the message says which one.
     """
     year, month = _summary_period(summary)
     if not year or not month:
@@ -380,7 +388,9 @@ def _stale_hours(summary):
     end = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
 
     live = frappe.db.sql(
-        """SELECT COALESCE(SUM(worked_seconds), 0) FROM `tabKG Employee Attendance Shift`
+        """SELECT COALESCE(SUM(worked_seconds), 0),
+                  COALESCE(SUM(credited_seconds), 0)
+           FROM `tabKG Employee Attendance Shift`
            WHERE employee = %s AND shift_date >= %s AND shift_date < %s
              AND status IN ('Paired', 'Manual')""",
         (summary.employee, start, end),
@@ -389,7 +399,13 @@ def _stale_hours(summary):
     stored_hours = float(summary.get("total_hours") or 0)
 
     if abs(live_hours - stored_hours) > 0.51:
-        return live_hours, stored_hours
+        return live_hours, stored_hours, "worked hours"
+
+    live_credited = float(live[0][1] or 0) / 3600.0
+    stored_credited = float(summary.get("credited_hours") or 0)
+    if abs(live_credited - stored_credited) > 0.01:
+        return live_credited, stored_credited, "policy-credited hours"
+
     return None
 
 

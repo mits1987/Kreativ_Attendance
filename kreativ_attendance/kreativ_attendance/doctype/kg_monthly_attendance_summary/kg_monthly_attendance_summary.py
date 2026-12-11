@@ -21,6 +21,11 @@ save goes through validate():
   * PD and overtime both come from the RAW worked hours, and PD is capped at
     WD. Capping each shift at the standard day length would throw away 2-4
     hours of real attendance on every routine 9-12 hour day.
+  * Overtime is measured against the hours actually worked. The credited
+    hours (a festival day paid as a full assigned shift) are policy, not
+    work: the overtime baseline already assumes a full assigned shift on
+    every working day, so counting the credit again would pay for the same
+    hours twice.
 """
 import frappe
 from frappe.model.document import Document
@@ -95,6 +100,7 @@ class KGMonthlyAttendanceSummary(Document):
         wd = float(self.wd or 0)
         std = float(self.standard_hours or 0)
         total = float(self.total_hours or 0)
+        credited = float(self.credited_hours or 0)
 
         # PD and overtime both come from the RAW worked hours.
         #
@@ -109,7 +115,19 @@ class KGMonthlyAttendanceSummary(Document):
         # PD reached WD the month was fully attended, so the only thing left
         # to pay for is the overtime. PD below WD means days were missed, and
         # a missed day is never also an overtime day.
-        derived = compute_attendance(total_hours=total, standard_hours=std, wd=wd)
+        #
+        # OVERTIME is measured against the hours actually worked. The
+        # credited hours (a festival day paid as a full assigned shift) are
+        # POLICY, not work: the baseline `wd * standard_hours` already
+        # assumes a full assigned shift on every working day, so the credit
+        # brings the employee UP TO that baseline. Counting it again as
+        # overtime would pay for the same hours twice - it gave 12 employees
+        # Rs 6,253 of pure overtime out of thin air the first time the
+        # festival rule ran.
+        derived = compute_attendance(
+            total_hours=total, standard_hours=std, wd=wd,
+            ot_base_hours=total - credited,
+        )
         self.required_hours = derived["required_hours"]
 
         # PD is editable: only recompute it when HR has not overridden it.

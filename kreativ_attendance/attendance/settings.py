@@ -139,6 +139,24 @@ def lwf_months() -> str:
     return str(get("lwf_months", "6,12") or "")
 
 
+def full_pay_dates() -> set:
+    """Dates on which a shift is paid as a FULL assigned shift.
+
+    Comma-separated ISO dates, e.g. "2026-11-07, 2026-11-14". On these days
+    the company pays the whole assigned shift to everyone who worked, so the
+    day does not depend on how the device happened to upload its punches.
+
+    See attendance/full_pay.py for the rule.
+    """
+    raw = str(get("full_pay_dates", "") or "")
+    out = set()
+    for part in raw.replace(";", ",").replace("\n", ",").split(","):
+        part = part.strip()
+        if part:
+            out.add(part)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Statutory ceilings
 # ---------------------------------------------------------------------------
