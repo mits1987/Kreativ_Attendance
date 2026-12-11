@@ -37,6 +37,9 @@ _DEFAULTS = {
     # work" before it becomes a blocking missing check-out. 36h covers the
     # 24-hour sessions this floor runs.
     "open_shift_grace_hours": 36.0,
+    # The longest IN -> OUT gap that is still treated as one shift. A longer
+    # gap means a punch is missing in between. See attendance/pairing.py.
+    "max_shift_hours": 30.0,
     "absent_deduction_enabled": 0,
     "absent_days_per_deduction": 2,
     "lwf_applicable": 1,
@@ -93,6 +96,24 @@ def default_standard_hours() -> float:
 
 def long_session_seconds() -> int:
     return int(float(get("long_session_hours", 13.0) or 13.0) * 3600)
+
+
+def max_shift_seconds() -> int:
+    """The longest IN -> OUT gap that is still one shift.
+
+    A stored 0 means "not set": a zero-hour maximum would refuse every
+    shift. Like the statutory ceilings, an unwritten value falls back to
+    the policy default rather than being taken literally.
+    """
+    from kreativ_attendance.attendance.pairing import DEFAULT_MAX_SHIFT_SECONDS
+
+    try:
+        value = float(get("max_shift_hours", 0) or 0)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_SHIFT_SECONDS
+    if value <= 0:
+        return DEFAULT_MAX_SHIFT_SECONDS
+    return int(value * 3600)
 
 
 def ot_rate_base() -> str:

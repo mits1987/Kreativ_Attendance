@@ -181,5 +181,6 @@ patches = [
     "kreativ_attendance.patches.v16_0.setup_payroll_structure",
     "kreativ_attendance.patches.v16_0.sync_lwf_rule",
     "kreativ_attendance.patches.v16_0.set_open_shift_grace_hours",
+    "kreativ_attendance.patches.v16_0.set_max_shift_hours",
     "kreativ_attendance.patches.v16_0.fix_employee_user_roles",
 ]

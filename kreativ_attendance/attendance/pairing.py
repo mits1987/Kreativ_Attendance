@@ -6,6 +6,25 @@ Mirrors user's existing pandas script logic exactly.
 from datetime import datetime, timedelta
 from typing import List, Dict, Tuple, Optional
 
+# The longest a single shift may be. A punch IN with its matching OUT further
+# away than this means a punch is MISSING in between, not that the employee
+# worked for three weeks.
+#
+# The data sets the number. Over Nov+Dec 2026 (930 paired shifts, device
+# truth) the durations fall into two groups with nothing in between:
+#
+#   * 8h .. 24.04h  - 923 shifts. The company runs 9h and 12h shifts, and
+#     the night workers punch in at 19:00-20:00 and out at 08:00 the next
+#     morning, so 19h-24h shifts are real.
+#   * 31.94h and up - 16 shifts, every one of them an artifact: an IN was
+#     left open and swallowed an OUT from days later, manufacturing hundreds
+#     of hours and overtime out of nothing.
+#
+# 30h sits in the empty gap between the two groups and is the longest shift
+# the company says it runs ("20, 24 or even 30 hours"). Anything longer is a
+# missing punch, never a shift.
+DEFAULT_MAX_SHIFT_SECONDS = 30 * 3600
+
 
 def seconds_from_hours(hours_value) -> int:
     """Convert '8:30' or 8.5 or 8 to seconds. Mirrors load_employee_hours() in user's script."""
@@ -23,6 +42,7 @@ def pair_checkins(
     standard_seconds: int,
     period_year: int,
     period_month: int,
+    max_shift_seconds: int = DEFAULT_MAX_SHIFT_SECONDS,
 ) -> Tuple[List[Dict], List[Dict]]:
     """
     Pair IN/OUT checkins alternately. Mirrors process_attendance_data().
@@ -32,6 +52,11 @@ def pair_checkins(
         - log_type: "IN" or "OUT"
         - log_type_raw: optional original state ("Check In" / "Check Out" / "Break In" / "Break Out")
         - checkin_name: str
+
+    max_shift_seconds: the longest IN -> OUT gap that is still a shift. A
+        longer gap means a punch is missing in between, so the pair is
+        refused and the unpaired punches are reported as anomalies instead
+        of being credited as hundreds of hours of work.
 
     Returns: (paired_shifts, anomalies)
 
@@ -44,6 +69,11 @@ def pair_checkins(
     """
     paired = []
     anomalies = []
+
+    # Never mutate the caller's list: the FIRST-RECORD-OUT rule below pops the
+    # first record, and a caller that runs the pairing twice (old vs new rules,
+    # or a retry) would silently lose that punch the second time.
+    sorted_checkins = list(sorted_checkins)
 
     # FIRST-RECORD-OUT rule: skip first if it's OUT (carryover from prev month)
     if sorted_checkins and sorted_checkins[0]["log_type"] == "OUT":
@@ -59,13 +89,20 @@ def pair_checkins(
             return paired, anomalies
 
     def emit_pair(in_rec, out_rec, next_i):
-        """Record one IN -> OUT shift. Returns the next index to process."""
+        """Record one IN -> OUT shift.
+
+        Returns the next index to process, or None when the pair is refused
+        because the gap is longer than a shift can physically be.
+        """
         check_in = in_rec["time"]
         check_out = out_rec["time"]
+        total_seconds = int((check_out - check_in).total_seconds())
+
+        if max_shift_seconds and total_seconds > max_shift_seconds:
+            return None
 
         # Only include if IN is in target month (matches user's `if check_in.month == process_month`)
         if check_in.year == period_year and check_in.month == period_month:
-            total_seconds = int((check_out - check_in).total_seconds())
             overtime_seconds = max(0, total_seconds - standard_seconds)
             paired.append({
                 "check_in_time": check_in,
@@ -77,6 +114,16 @@ def pair_checkins(
                 "shift_date": check_in.date(),
             })
         return next_i
+
+    def unpaired(rec, reason=None):
+        """Report one punch that has no partner."""
+        anomalies.append({
+            "time": rec["time"],
+            "log_type": rec["log_type"],
+            "log_type_raw": rec.get("log_type_raw"),
+            "reason": reason or f"unpaired_current_{rec['log_type']}",
+            "checkin_name": rec.get("checkin_name"),
+        })
 
     # pair alternately
     i = 0
@@ -108,7 +155,17 @@ def pair_checkins(
             continue
 
         if cur["log_type"] == "IN" and nxt["log_type"] == "OUT":
-            i = emit_pair(cur, nxt, i + 2)
+            next_i = emit_pair(cur, nxt, i + 2)
+            if next_i is not None:
+                i = next_i
+                continue
+            # The OUT is far too late for this IN: a punch is missing in
+            # between. The IN gets no shift and is reported as a missing
+            # check-out. The OUT is NOT consumed - it may belong to a later
+            # IN (the "first punch in -> next punch out" rule), and if it
+            # does not, it is reported as an unmatched OUT in its own right.
+            unpaired(cur)
+            i += 1
             continue
 
         if cur["log_type"] == "IN" and nxt["log_type"] == "IN":
@@ -137,13 +194,28 @@ def pair_checkins(
                 j += 1
 
             if clean and j < len(sorted_checkins) and sorted_checkins[j]["log_type"] == "OUT":
-                i = emit_pair(cur, sorted_checkins[j], j + 1)
+                next_i = emit_pair(cur, sorted_checkins[j], j + 1)
+                if next_i is not None:
+                    i = next_i
+                    continue
+                # Too far apart. The FIRST IN has no OUT of its own - a punch
+                # is missing in between. Report it and try the NEXT IN in the
+                # run against the same OUT.
+                #
+                # Real case: 2026-11-07, IN 08:17:15, IN 2026-11-28 07:57:27,
+                # OUT 2026-11-28 20:08:35. Pairing the first IN with the OUT
+                # produced a 515-hour "shift"; the truth is a missing check-out
+                # on Nov 7 and a normal 12h shift on Nov 28.
+                unpaired(cur)
+                i += 1
                 continue
 
             if clean:
-                # No OUT follows the run of INs: only the LAST IN is the
-                # unpaired one. Leave it to the "last unpaired record" block.
-                i = j - 1
+                # No OUT follows the run of INs: the employee never punched
+                # out. Report the FIRST IN of the run (that is when they
+                # arrived) and consume the whole run.
+                unpaired(cur)
+                i = j
                 continue
 
             # A break punch sits inside the run of INs — do not pair across

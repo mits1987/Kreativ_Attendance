@@ -133,14 +133,19 @@ class TestPairing(unittest.TestCase):
         assert paired[0]["check_in_time"] == datetime(2026, 5, 1, 8, 0)
         assert anomalies == []
 
-    def test_repeated_in_without_out_leaves_only_the_last_in_unpaired(self):
-        """IN, IN with no OUT -> one anomaly (the LAST IN), not two."""
+    def test_repeated_in_without_out_reports_the_first_in(self):
+        """IN, IN with no OUT -> one anomaly, and it is the FIRST IN.
+
+        The employee arrived at the first punch and never left. Reporting the
+        LAST IN would say "you turned up at 14:00 and never punched out",
+        which is wrong - they were there from 09:00.
+        """
         ck = [ci(9), ci(14)]
         paired, anomalies = pair_checkins(ck, 8 * 3600, 2026, 5)
         assert paired == []
         assert len(anomalies) == 1
-        assert anomalies[0]["reason"] == "unpaired_final_in"
-        assert anomalies[0]["time"] == datetime(2026, 5, 1, 14, 0)
+        assert anomalies[0]["reason"] == "unpaired_current_IN"
+        assert anomalies[0]["time"] == datetime(2026, 5, 1, 9, 0)
 
     def test_repeated_in_then_normal_second_shift(self):
         """IN, IN, OUT, IN, OUT -> first shift runs from the first IN."""
@@ -164,3 +169,100 @@ class TestPairing(unittest.TestCase):
         assert paired == []
         assert any(a["reason"] == "break_punch_next" for a in anomalies)
         assert any(a["reason"] == "break_punch_orig" for a in anomalies)
+
+    def test_pairing_does_not_mutate_the_caller_list(self):
+        """The carryover rule pops the first record - the caller's list must
+        survive, so the same punches can be paired again (old rule vs new)."""
+        ck = [co(2), ci(9), co(18)]
+        first, _ = pair_checkins(ck, 8 * 3600, 2026, 5)
+        second, _ = pair_checkins(ck, 8 * 3600, 2026, 5)
+        assert len(ck) == 3
+        assert len(first) == len(second) == 1
+
+
+class TestMaxShiftLength(unittest.TestCase):
+    """An IN is never paired with an OUT more than 30 hours later.
+
+    Without this rule a single missing punch pairs an IN with an OUT from
+    days later and the employee is paid for a 515-hour "shift".
+    """
+
+    def test_thirty_hour_shift_is_accepted(self):
+        """30h is the longest shift the company runs, so it must be allowed."""
+        ck = [
+            {"time": datetime(2026, 11, 1, 20, 0), "log_type": "IN", "log_type_raw": "Check In", "checkin_name": "a"},
+            {"time": datetime(2026, 11, 3, 2, 0), "log_type": "OUT", "log_type_raw": "Check Out", "checkin_name": "b"},
+        ]
+        paired, anomalies = pair_checkins(ck, 8 * 3600, 2026, 11)
+        assert len(paired) == 1
+        assert paired[0]["total_seconds"] == 30 * 3600
+        assert anomalies == []
+
+    def test_thirty_one_hour_shift_is_refused(self):
+        ck = [
+            {"time": datetime(2026, 11, 1, 20, 0), "log_type": "IN", "log_type_raw": "Check In", "checkin_name": "a"},
+            {"time": datetime(2026, 11, 3, 3, 0), "log_type": "OUT", "log_type_raw": "Check Out", "checkin_name": "b"},
+        ]
+        paired, anomalies = pair_checkins(ck, 8 * 3600, 2026, 11)
+        assert paired == []
+        assert len(anomalies) == 2
+        # The IN has no OUT (the shift is missing its exit punch)...
+        assert anomalies[0]["reason"] == "unpaired_current_IN"
+        assert anomalies[0]["checkin_name"] == "a"
+        # ...and the OUT has no IN.
+        assert anomalies[1]["reason"].endswith("_out")
+        assert anomalies[1]["checkin_name"] == "b"
+
+    def test_genuine_24h_night_shift_survives(self):
+        """The night workers punch in at 20:00 and out at 08:00 next day.
+        That is 24 hours and it is real work."""
+        ck = [
+            {"time": datetime(2026, 11, 1, 19, 58), "log_type": "IN", "log_type_raw": "Check In", "checkin_name": "a"},
+            {"time": datetime(2026, 11, 2, 19, 55), "log_type": "OUT", "log_type_raw": "Check Out", "checkin_name": "b"},
+        ]
+        paired, anomalies = pair_checkins(ck, 8 * 3600, 2026, 11)
+        assert len(paired) == 1
+        assert paired[0]["total_seconds"] == 23 * 3600 + 57 * 60
+        assert anomalies == []
+
+    def test_real_515_hour_case_is_refused(self):
+        """2026-11-07, HR-EMP-110: IN 08:17:15, IN 2026-11-28 07:57:27,
+        OUT 2026-11-28 20:08:35.
+
+        The old code paired the FIRST IN with the OUT and credited a
+        515-hour shift. The truth is a missing check-out on Nov 7 and a
+        normal 12h shift on Nov 28.
+        """
+        ck = [
+            {"time": datetime(2026, 11, 7, 8, 17, 15), "log_type": "IN", "log_type_raw": "Check In", "checkin_name": "a"},
+            {"time": datetime(2026, 11, 28, 7, 57, 27), "log_type": "IN", "log_type_raw": "Check In", "checkin_name": "b"},
+            {"time": datetime(2026, 11, 28, 20, 8, 35), "log_type": "OUT", "log_type_raw": "Check Out", "checkin_name": "c"},
+        ]
+        paired, anomalies = pair_checkins(ck, 8 * 3600, 2026, 11)
+        assert len(paired) == 1
+        assert paired[0]["check_in_name"] == "b"
+        assert paired[0]["check_out_name"] == "c"
+        assert paired[0]["total_seconds"] == 12 * 3600 + 11 * 60 + 8
+        assert len(anomalies) == 1
+        assert anomalies[0]["reason"] == "unpaired_current_IN"
+        assert anomalies[0]["checkin_name"] == "a"
+
+    def test_cap_can_be_raised_by_the_caller(self):
+        """The ceiling is a setting, not a hard-coded rule."""
+        ck = [
+            {"time": datetime(2026, 11, 1, 20, 0), "log_type": "IN", "log_type_raw": "Check In", "checkin_name": "a"},
+            {"time": datetime(2026, 11, 3, 3, 0), "log_type": "OUT", "log_type_raw": "Check Out", "checkin_name": "b"},
+        ]
+        paired, _ = pair_checkins(ck, 8 * 3600, 2026, 11, max_shift_seconds=40 * 3600)
+        assert len(paired) == 1
+        assert paired[0]["total_seconds"] == 31 * 3600
+
+    def test_no_cap_keeps_every_pair(self):
+        """max_shift_seconds=0 disables the rule entirely."""
+        ck = [
+            {"time": datetime(2026, 11, 1, 20, 0), "log_type": "IN", "log_type_raw": "Check In", "checkin_name": "a"},
+            {"time": datetime(2026, 11, 3, 3, 0), "log_type": "OUT", "log_type_raw": "Check Out", "checkin_name": "b"},
+        ]
+        paired, _ = pair_checkins(ck, 8 * 3600, 2026, 11, max_shift_seconds=0)
+        assert len(paired) == 1
+        assert paired[0]["total_seconds"] == 31 * 3600

@@ -404,14 +404,85 @@ def purge_test_attendance_data(dry_run=True):
     return report
 
 
-def purge_fabricated_checkins(start_date, end_date=None, dry_run=True):
-    """Delete check-ins that reuse a real device transaction id with a wrong
-    employee or a shifted time.
+def classify_divergent_rows(rows_by_tx, ledger, code_to_emp):
+    """Classify our rows against the device ledger. Pure - no database.
 
-    Earlier test scripts copied a genuine transaction id onto invented rows.
-    The device ledger is the only authority on what a transaction id means, so
-    a row is fabricated when its transaction id exists on the device but with a
-    different (device code, punch time).
+    rows_by_tx:  {tx_id: [ {"name", "employee", "time"}, ... ]}
+    ledger:      {tx_id: (device_code, device_punch_time)}
+    code_to_emp: {device_code: employee}
+
+    Returns (fabricated, restored, unresolved):
+      fabricated - an invented copy of a transaction whose device version we
+                   already hold. Safe to delete.
+      restored   - a genuine device punch whose time was edited later, and
+                   whose device version we do NOT hold. Must be put back to
+                   the device's time, never deleted.
+      unresolved - the device attributes the transaction to somebody else and
+                   we do not hold their row. Not safe to delete or rewrite.
+    """
+    fabricated = []
+    restored = []
+    unresolved = []
+
+    for txid, tx_rows in rows_by_tx.items():
+        entry = ledger.get(txid)
+        if not entry:
+            continue
+        code, punch_time = entry
+        true_employee = code_to_emp.get(code)
+
+        # Does the device's own version of this transaction exist here?
+        truth_held = any(
+            r["time"] == punch_time and (r["employee"] == true_employee or true_employee is None)
+            for r in tx_rows
+        )
+
+        for r in tx_rows:
+            if r["time"] == punch_time and r["employee"] == true_employee:
+                continue  # exactly the device's row
+            record = {
+                "name": r["name"],
+                "employee": r["employee"],
+                "time": r["time"],
+                "txid": txid,
+                "device_code": code,
+                "device_time": punch_time,
+                "device_employee": true_employee,
+            }
+            if truth_held:
+                fabricated.append(record)
+            elif true_employee and r["employee"] == true_employee:
+                restored.append(record)
+            else:
+                unresolved.append(record)
+
+    return fabricated, restored, unresolved
+
+
+def purge_fabricated_checkins(start_date, end_date=None, dry_run=True):
+    """Reconcile device-styled check-ins against the device ledger.
+
+    A row that carries a real device transaction id but disagrees with the
+    device can mean two very different things, and the difference decides
+    whether the row may be deleted:
+
+      * FABRICATED DUPLICATE - an invented row copied a genuine transaction id
+        and shifted its time. The genuine row is still in the table, so the
+        invented one adds nothing and is safe to delete.
+
+      * OVERWRITTEN GENUINE ROW - a real device punch whose time was edited
+        later. The genuine row is GONE, so deleting it would destroy a real
+        punch that is not held anywhere else.
+
+    The old code deleted both. That is how 117 genuine punches were lost:
+    a repair script had shifted a time, the purge "corrected" it by deleting
+    the row, and the real punch was never restored.
+
+    So the rule is now: a divergent row is only deleted when the device's own
+    version of that transaction is ALREADY in the table. Otherwise the row is
+    restored to the device's time and employee - never deleted.
+
+    Returns a report with "fabricated" (deleted), "restored" and "unresolved".
     """
     cfg = frappe.get_single("ZKTeco Config")
     start = get_datetime(start_date)
@@ -424,39 +495,43 @@ def purge_fabricated_checkins(start_date, end_date=None, dry_run=True):
     code_to_emp = {}
     for code, employee in _device_codes().items():
         code_to_emp[code] = employee
-    emp_to_code = {v: k for k, v in code_to_emp.items()}
 
-    fabricated = []
-    for row in frappe.db.sql(
+    rows = frappe.db.sql(
         "SELECT name, employee, time, device_id FROM `tabEmployee Checkin` "
         "WHERE time BETWEEN %s AND %s AND device_id LIKE %s",
         (start, end, "%(ZKTeco-%"),
-    ):
-        txid = row[3].split("(ZKTeco-")[-1].rstrip(")")
-        entry = ledger.get(txid)
-        if not entry:
-            continue
-        code, punch_time = entry
-        if emp_to_code.get(row[1]) == code and punch_time == str(row[2]):
-            continue
-        fabricated.append(
-            {
-                "name": row[0],
-                "employee": row[1],
-                "time": str(row[2]),
-                "txid": txid,
-                "device_code": code,
-                "device_time": punch_time,
-            }
-        )
+    )
+
+    # Group our rows by transaction id.
+    by_tx = {}
+    for name, employee, when, device_id in rows:
+        txid = device_id.split("(ZKTeco-")[-1].rstrip(")")
+        by_tx.setdefault(txid, []).append({
+            "name": name,
+            "employee": employee,
+            "time": str(when),
+        })
+
+    fabricated, restored, unresolved = classify_divergent_rows(by_tx, ledger, code_to_emp)
 
     report = {
         "window": [str(start), str(end)],
         "ledger_rows": len(ledger),
         "fabricated": fabricated,
+        "restored": restored,
+        "unresolved": unresolved,
     }
     if dry_run:
         return report
+
+    # Restore the genuine rows that were overwritten.
+    for record in restored:
+        frappe.db.sql(
+            "UPDATE `tabEmployee Checkin` SET time=%s WHERE name=%s",
+            (record["device_time"], record["name"]),
+        )
+    if restored:
+        frappe.db.commit()
 
     names = [f["name"] for f in fabricated]
     if names:

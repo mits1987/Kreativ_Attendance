@@ -123,6 +123,14 @@
       "description": "An employee who punched IN but has not punched OUT yet is treated as still at work for this many hours. Only after the grace expires does the missing OUT punch become a blocking issue. Set to 0 to treat every open shift as blocking."
     },
     {
+      "fieldname": "max_shift_hours",
+      "fieldtype": "Float",
+      "default": "30",
+      "precision": "2",
+      "label": "Maximum Shift Length (hours)",
+      "description": "An IN punch is never paired with an OUT more than this many hours later. A longer gap means a punch is missing in between, so the pair is refused and reported as a missing check-out instead of being credited as hundreds of hours of work. The company runs shifts up to 30 hours, so leave it at 30 unless the policy changes."
+    },
+    {
       "fieldname": "deduction_section",
       "fieldtype": "Section Break",
       "label": "Pay Day Deductions"

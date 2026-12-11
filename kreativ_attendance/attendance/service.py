@@ -26,6 +26,12 @@ def _default_standard_seconds() -> int:
     return int(kg_settings.default_standard_hours() * 3600)
 
 
+def _max_shift_seconds() -> int:
+    """The longest IN -> OUT gap that is still one shift. See pairing.py."""
+    from kreativ_attendance.attendance import settings as kg_settings
+    return kg_settings.max_shift_seconds()
+
+
 DOCTYPE = "KG Employee Attendance Shift"
 LOCK_DOCTYPE = "KG Employee Shift Lock"
 
@@ -294,6 +300,7 @@ def recalculate_period(year: int, month: int, employee: str = None) -> dict:
             standard_seconds=standard,
             period_year=year,
             period_month=month,
+            max_shift_seconds=_max_shift_seconds(),
         )
 
         for p in paired:
