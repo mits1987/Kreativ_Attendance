@@ -37,12 +37,67 @@ def seconds_from_hours(hours_value) -> int:
         return int(hours_value * 3600)
 
 
+def classify_leading_out(
+    out_time: datetime,
+    period_year: int,
+    period_month: int,
+    window_start: Optional[datetime] = None,
+    max_shift_seconds: int = DEFAULT_MAX_SHIFT_SECONDS,
+) -> str:
+    """Classify an OUT that is the employee's FIRST punch in the fetch window.
+
+    The old rule called every leading OUT a "previous_month_carryover" and
+    treated it as INFORMATIONAL - "a night shift that started last month,
+    safe to ignore". That is only true when the OUT really does close a
+    shift that began BEFORE the fetch window.
+
+    A leading OUT can close an earlier shift only if that shift's IN is
+
+      (a) earlier than the OUT, and
+      (b) OUTSIDE the fetch window - otherwise the IN would be the first
+          record and the leading OUT would never be seen, and
+      (c) no longer than a shift can physically be (`max_shift_seconds`).
+
+    (b) puts the IN before `window_start`; (c) then puts the OUT before
+    `window_start + max_shift_seconds`. So an OUT at or after that point
+    CANNOT belong to any shift at all: it is an orphan, i.e. an employee who
+    punched OUT and never punched IN.
+
+    With the real fetch window (period_start - 2 days) and a 30h cap, that
+    bound is period_start - 18h - which is BEFORE the month starts. Every
+    anomaly row that lands inside the target month is therefore an orphan,
+    never a carryover. Labelling it "carryover" hid it from the blocking
+    quality gate and silently cost the employee the hours of that shift.
+
+    Real case (November 2026, on kreativ316): all 5 "carryover" rows were
+    orphan OUTs - HR-EMP-84 (Nov 1), 106 (Nov 2), 131 (Nov 23), 133 (Nov 25)
+    and 134 (Nov 28). The device ledger confirms the device holds the OUT and
+    no IN on any of those days.
+
+    Returns "previous_month_carryover" (informational) only when a genuine
+    carryover is possible, otherwise "unpaired_current_OUT" (which the
+    service maps to `missing_checkin`).
+    """
+    if window_start is not None and max_shift_seconds:
+        if out_time < window_start + timedelta(seconds=max_shift_seconds):
+            return "previous_month_carryover"
+        return "unpaired_current_OUT"
+
+    # Without a window (or with the max-shift cap switched off) the bound
+    # cannot be tested. Fall back to the period test: a caller that fetched
+    # from the period start cannot have a carryover inside the period.
+    if out_time.year == period_year and out_time.month == period_month:
+        return "unpaired_current_OUT"
+    return "previous_month_carryover"
+
+
 def pair_checkins(
     sorted_checkins: List[Dict],
     standard_seconds: int,
     period_year: int,
     period_month: int,
     max_shift_seconds: int = DEFAULT_MAX_SHIFT_SECONDS,
+    window_start: Optional[datetime] = None,
 ) -> Tuple[List[Dict], List[Dict]]:
     """
     Pair IN/OUT checkins alternately. Mirrors process_attendance_data().
@@ -58,6 +113,13 @@ def pair_checkins(
         longer gap means a punch is missing in between, so the pair is
         refused and the unpaired punches are reported as anomalies instead
         of being credited as hundreds of hours of work.
+
+    window_start: the first instant of the fetch window. A punch that is the
+        employee's FIRST in the window and is an OUT can only be a genuine
+        cross-month carryover if it could still close a shift that began
+        before the window - see `classify_leading_out`. Passing it is what
+        separates "the employee forgot to punch IN" from "that OUT belongs to
+        last month's shift".
 
     Returns: (paired_shifts, anomalies)
 
@@ -76,14 +138,26 @@ def pair_checkins(
     # or a retry) would silently lose that punch the second time.
     sorted_checkins = list(sorted_checkins)
 
-    # FIRST-RECORD-OUT rule: skip first if it's OUT (carryover from prev month)
+    # FIRST-RECORD-OUT rule: the first punch in the window is an OUT.
+    #
+    # It is either the tail of a shift that began before the window (a real
+    # cross-month carryover) or an orphan: an employee who punched OUT and
+    # never punched IN. `classify_leading_out` decides which, from the fetch
+    # window - because the first rule of payroll accuracy is that a missing
+    # punch must never be hidden.
     if sorted_checkins and sorted_checkins[0]["log_type"] == "OUT":
         skipped = sorted_checkins.pop(0)
         anomalies.append({
             "time": skipped["time"],
             "log_type": skipped["log_type"],
             "log_type_raw": skipped.get("log_type_raw"),
-            "reason": "previous_month_carryover",
+            "reason": classify_leading_out(
+                skipped["time"],
+                period_year,
+                period_month,
+                window_start,
+                max_shift_seconds,
+            ),
             "checkin_name": skipped.get("checkin_name"),
         })
         if not sorted_checkins:

@@ -5,6 +5,7 @@ from kreativ_attendance.attendance.pairing import (
     pair_checkins,
     seconds_from_hours,
     format_hhmm,
+    classify_leading_out,
 )
 
 
@@ -38,12 +39,20 @@ class TestPairing(unittest.TestCase):
         assert sum(p["total_seconds"] for p in paired) == 8 * 3600
         assert sum(p["overtime_seconds"] for p in paired) == 0
 
-    def test_first_record_out_skipped_as_carryover(self):
+    def test_first_record_out_is_not_silently_a_carryover(self):
+        """A leading OUT inside the month is an ORPHAN, not a carryover.
+
+        The employee punched OUT and never punched IN, so the hours of that
+        shift are missing from the payroll. The old rule called every leading
+        OUT a "previous_month_carryover" and treated it as informational,
+        which hid the missing shift from the blocking quality gate.
+        """
         ck = [co(2), ci(9), co(18)]
         paired, anomalies = pair_checkins(ck, 8 * 3600, 2026, 5)
         assert len(paired) == 1
         assert paired[0]["total_seconds"] == 9 * 3600
-        assert any(a["reason"] == "previous_month_carryover" for a in anomalies)
+        assert any(a["reason"] == "unpaired_current_OUT" for a in anomalies)
+        assert not any(a["reason"] == "previous_month_carryover" for a in anomalies)
 
     def test_overnight_shift(self):
         ck = [ci(22), {"time": datetime(2026, 5, 2, 6, 0), "log_type": "OUT", "log_type_raw": "Check Out", "checkin_name": None}]
@@ -178,6 +187,102 @@ class TestPairing(unittest.TestCase):
         second, _ = pair_checkins(ck, 8 * 3600, 2026, 5)
         assert len(ck) == 3
         assert len(first) == len(second) == 1
+
+
+class TestLeadingOutClassification(unittest.TestCase):
+    """The FIRST-RECORD-OUT rule - a leading OUT is only a carryover when the
+    fetch window can still hold the IN that opened the shift.
+
+    `recalculate_period` fetches punches from period_start - 2 days and the
+    longest shift allowed is 30h. A leading OUT can therefore only close a
+    shift that began before the window if it is before
+    `window_start + 30h` - which, for a 48h window, is before the month even
+    starts. Every leading OUT that lands INSIDE the month is an orphan: an
+    employee who punched OUT and never punched IN, with the hours of that
+    shift missing from the payroll.
+    """
+
+    WINDOW_START = datetime(2026, 10, 30)      # Nov 1 - 2 days
+    CARRYOVER_BOUND = datetime(2026, 10, 31, 6)  # window_start + 30h
+    MAX_SHIFT = 30 * 3600
+
+    def _leading_out(self, out_time):
+        return {"time": out_time, "log_type": "OUT",
+                "log_type_raw": "Check Out", "checkin_name": "x"}
+
+    def test_out_before_the_bound_can_be_a_carryover(self):
+        """An OUT early in the window may close a shift from before it."""
+        paired, anomalies = pair_checkins(
+            [self._leading_out(datetime(2026, 10, 30, 12, 0))],
+            8 * 3600, 2026, 11,
+            max_shift_seconds=self.MAX_SHIFT,
+            window_start=self.WINDOW_START,
+        )
+        assert paired == []
+        assert anomalies[0]["reason"] == "previous_month_carryover"
+
+    def test_out_after_the_bound_is_an_orphan(self):
+        paired, anomalies = pair_checkins(
+            [self._leading_out(datetime(2026, 11, 1, 18, 33, 19))],
+            8 * 3600, 2026, 11,
+            max_shift_seconds=self.MAX_SHIFT,
+            window_start=self.WINDOW_START,
+        )
+        assert paired == []
+        assert anomalies[0]["reason"] == "unpaired_current_OUT"
+
+    def test_every_real_november_orphan_is_now_flagged(self):
+        """The five November 2026 rows that were labelled 'carryover'.
+
+        HR-EMP-84 (Nov 1), 106 (Nov 2), 131 (Nov 23), 133 (Nov 25),
+        134 (Nov 28). The device ledger holds the OUT and no IN on any of
+        those days, so the shift really is missing from the payroll.
+        """
+        real = [
+            ("HR-EMP-84", datetime(2026, 11, 1, 18, 33, 19)),
+            ("HR-EMP-106", datetime(2026, 11, 2, 8, 10, 30)),
+            ("HR-EMP-131", datetime(2026, 11, 23, 19, 59, 40)),
+            ("HR-EMP-133", datetime(2026, 11, 25, 17, 53, 26)),
+            ("HR-EMP-134", datetime(2026, 11, 28, 18, 51, 50)),
+        ]
+        for emp, out_time in real:
+            _, anomalies = pair_checkins(
+                [self._leading_out(out_time)],
+                8 * 3600, 2026, 11,
+                max_shift_seconds=self.MAX_SHIFT,
+                window_start=self.WINDOW_START,
+            )
+            assert anomalies[0]["reason"] == "unpaired_current_OUT", emp
+
+    def test_a_leading_out_is_still_skipped_from_pairing(self):
+        """The classification changes the LABEL only - the pairing itself is
+        unchanged, so no shift is invented and no punch is double counted."""
+        ck = [
+            self._leading_out(datetime(2026, 11, 1, 18, 33, 19)),
+            {"time": datetime(2026, 11, 3, 9, 8, 8), "log_type": "IN",
+             "log_type_raw": "Check In", "checkin_name": "y"},
+            {"time": datetime(2026, 11, 3, 18, 5, 0), "log_type": "OUT",
+             "log_type_raw": "Check Out", "checkin_name": "z"},
+        ]
+        paired, anomalies = pair_checkins(
+            ck, 8 * 3600, 2026, 11,
+            max_shift_seconds=self.MAX_SHIFT,
+            window_start=self.WINDOW_START,
+        )
+        assert len(paired) == 1
+        assert paired[0]["total_seconds"] == 8 * 3600 + 56 * 60 + 52
+        assert len(anomalies) == 1
+        assert anomalies[0]["reason"] == "unpaired_current_OUT"
+
+    def test_classify_leading_out_without_a_window_uses_the_period(self):
+        """Without a window the period test applies: an OUT inside the month
+        cannot be the tail of a shift from before the month."""
+        assert classify_leading_out(
+            datetime(2026, 11, 1, 18, 33), 2026, 11
+        ) == "unpaired_current_OUT"
+        assert classify_leading_out(
+            datetime(2026, 10, 31, 18, 33), 2026, 11
+        ) == "previous_month_carryover"
 
 
 class TestMaxShiftLength(unittest.TestCase):

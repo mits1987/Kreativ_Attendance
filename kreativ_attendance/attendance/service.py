@@ -349,6 +349,11 @@ def recalculate_period(year: int, month: int, employee: str = None) -> dict:
             period_year=year,
             period_month=month,
             max_shift_seconds=_max_shift_seconds(),
+            # The fetch window decides whether a leading OUT is a real
+            # cross-month carryover or an employee who forgot to punch IN.
+            # Without it, every leading OUT was dismissed as "carryover"
+            # and the missing hours were never flagged.
+            window_start=fetch_start,
         )
 
         for p in paired:

@@ -26,8 +26,18 @@ def tx(tx_id, punch_time, state="0", emp_code="8"):
     }
 
 
-def row(name, employee, time, log_type):
-    return {"name": name, "employee": employee, "time": time, "log_type": log_type}
+def row(name, employee, time, log_type, device_id="Kreativ Gravures (ZKTeco-999)"):
+    return {
+        "name": name,
+        "employee": employee,
+        "time": time,
+        "log_type": log_type,
+        "device_id": device_id,
+    }
+
+
+def manual_row(name, employee, time, log_type, device_id="WhatsApp"):
+    return row(name, employee, time, log_type, device_id=device_id)
 
 
 class TestClassifyPunches(unittest.TestCase):
@@ -131,6 +141,100 @@ class TestClassifyPunches(unittest.TestCase):
         assert result["missing"] == []
         assert len(result["unknown_employee"]) == 1
         assert result["unknown_employee"][0]["emp_code"] == "999"
+
+    # ------------------------------------------------------------------
+    # The same physical event, reported twice
+    #
+    # A punch reported through WhatsApp/ESS carries the time the MESSAGE
+    # arrived, not the time the employee punched. The device records the
+    # same event a couple of minutes later (25s - 3m20s on the November
+    # ledger). The device transaction then has no id in Frappe, and
+    # inserting it pairs the SAME shift twice - the hours double.
+    # ------------------------------------------------------------------
+
+    def test_manual_twin_a_few_minutes_away_is_a_shadow(self):
+        """HR-EMP-122, 2026-11-02: device IN 08:59:47, WhatsApp IN 09:03:05."""
+        t = tx("32058", "2026-11-02 08:59:47", state="0", emp_code="122")
+        result = classify_punches(
+            [t],
+            rows_by_tx={},
+            rows_by_emp={
+                "HR-EMP-122": [
+                    manual_row("M1", "HR-EMP-122", datetime(2026, 11, 2, 9, 3, 5), "IN"),
+                ],
+            },
+            employee_by_code={"122": "HR-EMP-122"},
+        )
+        assert result["missing"] == []
+        assert len(result["shadows"]) == 1
+        assert result["shadows"][0]["tx_id"] == "32058"
+        assert result["shadows"][0]["shadow_name"] == "M1"
+
+    def test_a_very_late_manual_report_is_reported_not_inserted(self):
+        """HR-EMP-3, 2026-11-01: device OUT 18:17:28, WhatsApp "Out" 23:21:57.
+
+        The bare "Out" message arrived five hours after the terminal punch.
+        Inserting the device punch would pair the same shift twice.
+        """
+        t = tx("32028", "2026-11-01 18:17:28", state="1", emp_code="3")
+        result = classify_punches(
+            [t],
+            rows_by_tx={},
+            rows_by_emp={
+                "HR-EMP-3": [
+                    manual_row("M2", "HR-EMP-3", datetime(2026, 11, 1, 9, 19, 57), "IN"),
+                    manual_row("M3", "HR-EMP-3", datetime(2026, 11, 1, 23, 21, 57), "OUT"),
+                ],
+            },
+            employee_by_code={"3": "HR-EMP-3"},
+        )
+        assert result["missing"] == []
+        assert len(result["manual_duplicates"]) == 1
+        dup = result["manual_duplicates"][0]
+        assert dup["tx_id"] == "32028"
+        assert dup["manual_name"] == "M3"
+        assert dup["device_time"] == datetime(2026, 11, 1, 18, 17, 28)
+
+    def test_a_punch_between_them_means_two_different_events(self):
+        """An OUT in between proves the device punch is a separate event.
+
+        The employee worked a morning and an evening shift: the manual OUT
+        belongs to the morning, the device IN starts the evening. The device
+        punch must be inserted - suppressing it would lose a real punch.
+        """
+        t = tx("32060", "2026-11-02 18:00:00", state="0", emp_code="122")
+        result = classify_punches(
+            [t],
+            rows_by_tx={},
+            rows_by_emp={
+                "HR-EMP-122": [
+                    manual_row("M4", "HR-EMP-122", datetime(2026, 11, 2, 9, 3, 5), "IN"),
+                    row("D1", "HR-EMP-122", datetime(2026, 11, 2, 17, 55, 0), "OUT"),
+                    manual_row("M5", "HR-EMP-122", datetime(2026, 11, 2, 16, 0, 0), "OUT"),
+                ],
+            },
+            employee_by_code={"122": "HR-EMP-122"},
+        )
+        assert len(result["missing"]) == 1
+        assert result["missing"][0]["tx_id"] == "32060"
+        assert result["manual_duplicates"] == []
+
+    def test_a_manual_row_far_away_is_still_missing(self):
+        """Eight hours away, with a punch in between: a different event."""
+        t = tx("32061", "2026-11-02 18:00:00", state="0", emp_code="122")
+        result = classify_punches(
+            [t],
+            rows_by_tx={},
+            rows_by_emp={
+                "HR-EMP-122": [
+                    manual_row("M6", "HR-EMP-122", datetime(2026, 11, 2, 9, 3, 5), "IN"),
+                    row("D2", "HR-EMP-122", datetime(2026, 11, 2, 12, 0, 0), "OUT"),
+                ],
+            },
+            employee_by_code={"122": "HR-EMP-122"},
+        )
+        assert len(result["missing"]) == 1
+        assert result["manual_duplicates"] == []
 
     def test_transaction_without_id_is_ignored(self):
         t = tx(None, "2026-12-08 09:00:00")

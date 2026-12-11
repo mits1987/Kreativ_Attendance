@@ -93,6 +93,31 @@ SHADOW_TOLERANCE_SECONDS = 90
 # exactly on the boundary still finds its neighbour.
 SHADOW_MARGIN_HOURS = 24
 
+# A punch reported through WhatsApp/ESS carries the time the MESSAGE was
+# received, not the time the employee actually punched. The floor's real lag
+# between the terminal punch and the message is 25 seconds to 3m20s, so a
+# device punch that lands within this window of a MANUAL punch of the same
+# direction is the same physical event, reported twice.
+#
+# Measured on the November 2026 ledger: 8 of the 9 device punches we did not
+# hold had a WhatsApp twin 25s - 3m20s away. Before this rule they were
+# classified "missing" and INSERTED, which pairs the same shift twice and
+# doubles the hours.
+MANUAL_SHADOW_TOLERANCE_SECONDS = 15 * 60
+
+# A manual report can be much later than the punch it reports - on 2026-11-01
+# HR-EMP-3 punched out at the device at 18:17:28 and the bare "Out" message
+# arrived at 23:21:57, five hours later, and the shift was credited as 14
+# hours instead of 8.96.
+#
+# A device transaction that lands this far from a MANUAL punch of the same
+# direction, with NO punch of any kind in between, is almost certainly that
+# same event. It is reported as a "manual_duplicate" and NEVER inserted:
+# inserting it would pair the shift twice. The trade-off is deliberate - a
+# suppressed punch leaves a visible anomaly for a human to resolve, while an
+# inserted duplicate silently doubles the hours.
+MANUAL_DUPLICATE_MAX_GAP_SECONDS = 8 * 3600
+
 
 def _tx_id(transaction):
     return str(transaction.get("id") or "").strip()
@@ -116,17 +141,46 @@ def _log_type(transaction):
     return "OUT" if state == "1" else "IN"
 
 
+def _is_manual_row(row):
+    """True when the punch did NOT come from the device terminal.
+
+    Device rows carry their transaction id in the device_id; everything else
+    (WhatsApp, ESS, the attendance app's own rows) is a human report.
+    """
+    return "ZKTeco-" not in str(row.get("device_id") or "")
+
+
+def _nothing_in_between(rows, device_time, row_time):
+    """True when no punch at all sits between the device punch and the row.
+
+    Two punches with nothing between them are the same physical event
+    reported twice. A punch in between means they are two different events -
+    an employee who works a morning and an evening shift has an OUT between
+    the two INs, and that OUT is what tells the two apart.
+    """
+    lo, hi = (device_time, row_time) if device_time <= row_time else (row_time, device_time)
+    for r in rows:
+        if r["time"] == lo or r["time"] == hi:
+            continue
+        if lo < r["time"] < hi:
+            return False
+    return True
+
+
 def classify_punches(transactions, rows_by_tx, rows_by_emp, employee_by_code,
-                     shadow_tolerance=SHADOW_TOLERANCE_SECONDS):
+                     shadow_tolerance=SHADOW_TOLERANCE_SECONDS,
+                     manual_shadow_tolerance=MANUAL_SHADOW_TOLERANCE_SECONDS,
+                     manual_duplicate_max_gap=MANUAL_DUPLICATE_MAX_GAP_SECONDS):
     """Classify device transactions against what Frappe holds. Pure.
 
     transactions:     list of device transaction dicts
     rows_by_tx:       {tx_id: [ {name, employee, time, log_type}, ... ]}
-    rows_by_emp:      {employee: [ {name, time, log_type}, ... ]}
+    rows_by_emp:      {employee: [ {name, time, log_type, device_id}, ... ]}
     employee_by_code: {emp_code: employee name}
 
     Returns a dict with the keys:
-        in_sync, time_edits, shadows, missing, unknown_employee, extra_rows
+        in_sync, time_edits, shadows, manual_duplicates, missing,
+        unknown_employee, extra_rows
 
     ONE DEVICE ID IS NOT ONE PHYSICAL PUNCH
     ----------------------------------------
@@ -154,6 +208,7 @@ def classify_punches(transactions, rows_by_tx, rows_by_emp, employee_by_code,
         "in_sync": [],
         "time_edits": [],
         "shadows": [],
+        "manual_duplicates": [],
         "missing": [],
         "unknown_employee": [],
         "extra_rows": [],
@@ -210,11 +265,30 @@ def classify_punches(transactions, rows_by_tx, rows_by_emp, employee_by_code,
             continue
 
         log_type = _log_type(tx)
+        emp_rows = sorted(
+            rows_by_emp.get(employee, []), key=lambda r: r["time"]
+        )
         shadow = None
-        for row in rows_by_emp.get(employee, []):
+        manual_duplicate = None
+        for row in emp_rows:
             delta = (row["time"] - device_time).total_seconds()
-            if abs(delta) <= shadow_tolerance and row.get("log_type") == log_type:
+            if row.get("log_type") != log_type:
+                continue
+            if abs(delta) <= shadow_tolerance:
                 shadow = (row, delta)
+                break
+            if not _is_manual_row(row):
+                continue
+            if abs(delta) <= manual_shadow_tolerance:
+                # The employee reported the same event by message and the
+                # device recorded it a couple of minutes later.
+                shadow = (row, delta)
+                break
+            if abs(delta) <= manual_duplicate_max_gap and _nothing_in_between(
+                emp_rows, device_time, row["time"]
+            ):
+                # A late report of the same event. Reported, never inserted.
+                manual_duplicate = (row, delta)
                 break
 
         if shadow:
@@ -227,6 +301,18 @@ def classify_punches(transactions, rows_by_tx, rows_by_emp, employee_by_code,
                 "log_type": log_type,
                 "shadow_name": row["name"],
                 "shadow_time": row["time"],
+                "delta_seconds": delta,
+            })
+        elif manual_duplicate:
+            row, delta = manual_duplicate
+            result["manual_duplicates"].append({
+                "tx_id": tx_id,
+                "device_time": device_time,
+                "employee": employee,
+                "emp_code": emp_code,
+                "log_type": log_type,
+                "manual_name": row["name"],
+                "manual_time": row["time"],
                 "delta_seconds": delta,
             })
         else:
@@ -341,7 +427,7 @@ def _load_frappe_state(start, end):
     margin = dt.timedelta(hours=SHADOW_MARGIN_HOURS)
     rows_by_emp = {}
     for row in frappe.db.sql(
-        "SELECT name, employee, time, log_type FROM `tabEmployee Checkin` "
+        "SELECT name, employee, time, log_type, device_id FROM `tabEmployee Checkin` "
         "WHERE time >= %s AND time < %s",
         (start - margin, end + margin),
         as_dict=True,
@@ -511,6 +597,7 @@ def reconcile_device_ledger(days=DEFAULT_WINDOW_DAYS, dry_run=False):
         "missing": [],
         "inserted": [],
         "shadows": [],
+        "manual_duplicates": [],
         "time_edits": [],
         "extra_rows": [],
         "disputed_days": [],
@@ -557,6 +644,7 @@ def reconcile_device_ledger(days=DEFAULT_WINDOW_DAYS, dry_run=False):
         for item in classified["missing"]
     ]
     report["shadows"] = classified["shadows"]
+    report["manual_duplicates"] = classified["manual_duplicates"]
     report["time_edits"] = classified["time_edits"]
     report["extra_rows"] = classified["extra_rows"]
     report["unknown_employee"] = classified["unknown_employee"]
@@ -637,6 +725,7 @@ def scheduled_reconcile():
                     if v.get("verdict") == "device_silent"
                 ),
                 "shadows": len(report.get("shadows") or []),
+                "manual_duplicates": len(report.get("manual_duplicates") or []),
                 "errors": report.get("errors") or [],
             },
             expires_in_sec=86400 * 7,
