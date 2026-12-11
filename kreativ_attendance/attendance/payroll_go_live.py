@@ -96,7 +96,8 @@ def readiness(year: int, month: int, allow_unpriced: bool = False) -> dict:
         # guards read them to work out which month to check. Without them
         # every row silently answered "not stale".
         fields=["name", "employee", "employee_name", "status", "pay_days",
-                "period_year", "period_month", "total_hours", "wd",
+                "period_year", "period_month", "total_hours", "wd", "wo", "ph",
+                "holiday_list",
                 "rate_of_wages", "standard_hours", "ot_hours",
                 "days_in_month", "ot_amount", "bonus_amount"],
         order_by="employee",
@@ -119,20 +120,26 @@ def readiness(year: int, month: int, allow_unpriced: bool = False) -> dict:
           if unreviewed else "{0} rows reviewed or locked".format(len(summaries)))
 
     # --- The summary still matches the punches and the employee record -----
-    # Two kinds of staleness, and BOTH block:
+    # Three kinds of staleness, and ALL block:
+    #   * the CALENDAR moved - the Holiday List was edited after the summary
+    #     was built, so WD/WO/PH (and therefore Pay Days) no longer describe
+    #     the month the slip would be paid for;
     #   * the hours moved - the shift table no longer produces the worked
     #     hours the summary recorded;
     #   * the MONEY moved - the employee's wage or working_hours was changed
     #     after the summary was built, so the stored overtime amount is no
     #     longer that employee's overtime.
+    stale_calendar = _stale_calendar_map(summaries)
     stale_hours = _stale_summaries(summaries)
     stale_pay = _stale_pay_input_map(summaries)
     stale_employees = []
     for s in summaries:
         employee = s["employee"]
-        reason = stale_pay.get(employee)
+        reason = stale_calendar.get(employee)
         if reason:
             stale_employees.append("{0} ({1})".format(employee, reason))
+        elif stale_pay.get(employee):
+            stale_employees.append("{0} ({1})".format(employee, stale_pay[employee]))
         elif any(h["employee"] == employee for h in stale_hours):
             stale_employees.append("{0} (hours changed)".format(employee))
     check("summaries_current",
@@ -356,6 +363,13 @@ def _stale_pay_input_map(summaries):
     from kreativ_attendance.attendance.salary_slip_override import _stale_pay_input_map
 
     return _stale_pay_input_map(summaries)
+
+
+def _stale_calendar_map(summaries):
+    """{employee: reason} for summaries whose holiday calendar moved."""
+    from kreativ_attendance.attendance.salary_slip_override import _stale_calendar_map
+
+    return _stale_calendar_map(summaries)
 
 
 def _formulas_current(structure):

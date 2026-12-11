@@ -253,7 +253,7 @@ def preview_payroll(year: int = None, month: int = None) -> dict:
         # `period_year` / `period_month` are needed by the staleness check -
         # without them it answered "not stale" for every row.
         fields=["name", "employee", "employee_name", "pd", "wo", "ph", "pay_days",
-                "period_year", "period_month",
+                "period_year", "period_month", "holiday_list",
                 "ot_hours", "ot_amount", "standard_hours", "total_hours",
                 "wd", "rate_of_wages", "anomaly_count", "days_in_month",
                 "bonus_amount"],
@@ -386,19 +386,24 @@ def _production_bonus_map(employees, year: int, month: int) -> dict:
 def _is_stale(summary) -> bool:
     """True when the summary no longer describes the employee's month.
 
-    Two different kinds of staleness:
+    Three different kinds of staleness:
       * the hours moved - the shift table no longer produces the worked
         hours the summary recorded;
       * the MONEY moved - the employee's wage or working_hours was changed
         after the summary was built, so the stored overtime amount is no
-        longer the employee's overtime.
+        longer the employee's overtime;
+      * the CALENDAR moved - the employee's Holiday List was edited after
+        the month was built, so the stored WD/WO/PH (and therefore the
+        Pay Days) describe a month that no longer exists.
     """
     from kreativ_attendance.attendance.salary_slip_override import (
+        _stale_calendar,
         _stale_hours,
         _stale_pay_inputs,
     )
     return (_stale_hours(summary) is not None
-            or _stale_pay_inputs(summary) is not None)
+            or _stale_pay_inputs(summary) is not None
+            or _stale_calendar(summary) is not None)
 
 
 @frappe.whitelist()

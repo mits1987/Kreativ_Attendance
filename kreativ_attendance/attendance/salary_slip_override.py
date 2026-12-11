@@ -250,6 +250,23 @@ class KGSalarySlip(SalarySlip):
                 title="Attendance summary is stale",
             )
 
+        # The hours and the wage can both be perfectly consistent while the
+        # CALENDAR is not: the summary stores the WD/WO/PH breakdown it was
+        # built with, and those come from the employee's Holiday List. Edit
+        # the list after the month was built and every Pay Days figure in the
+        # summary describes a month that no longer exists.
+        reason = _stale_calendar(summary)
+        if reason:
+            frappe.throw(
+                "The Monthly Attendance Summary for {0} / {1} was built with a "
+                "holiday calendar that no longer applies: {2}.\n\n"
+                "Rebuild the month (Attendance Month Console -> Build Pay Days) "
+                "and review it again before running payroll. A payslip must not "
+                "be paid on a month that has since changed its working days."
+                .format(summary.employee, summary.period, reason),
+                title="Attendance summary is stale",
+            )
+
     def _kg_guard_lwp(self, summary):
         """Refuse to pay an approved Leave Without Pay day.
 
@@ -443,6 +460,87 @@ def _stale_pay_inputs(summary, std_map=None, std_default=None):
             stored_ot, live_ot)
 
     return None
+
+
+def _stale_calendar(summary):
+    """Return a reason string when the summary's CALENDAR is out of date.
+
+    The Monthly Attendance Summary stores the WD/WO/PH breakdown it was built
+    with. Those numbers come from the employee's Holiday List, so editing the
+    list after the summary was built leaves every Pay Days figure in the
+    summary describing a month that no longer exists.
+
+    Real case (November 2026, found 2026-12-11): 'Guru Nanak Jayanti' was
+    removed from 'KG 2026 Friday' after the November summaries were built.
+    November went from 6 public holidays to 5 and WD from 20 to 21, and 34
+    employees' Pay Days dropped by a day each (about Rs 38,500 of gross).
+    The hours check could not see it - the shift table did not change - and
+    the pay-input check could not see it either - the wage did not change.
+    Only the calendar changed.
+
+    Returns None when the summary is current, otherwise a short reason.
+    """
+    year, month = _summary_period(summary)
+    if not year or not month:
+        return None
+
+    from kreativ_attendance.attendance.calendar_util import calendar_for_employee
+
+    try:
+        cal = calendar_for_employee(summary.employee, year, month, use_cache=False)
+    except Exception:
+        frappe.log_error(
+            title="KG Attendance: could not check a summary row against the "
+                  "holiday calendar",
+            message=frappe.get_traceback(),
+        )
+        return "the holiday calendar could not be checked"
+
+    stored_list = summary.get("holiday_list")
+    live_list = cal.get("holiday_list")
+    if stored_list != live_list:
+        return "holiday list changed from {0!r} to {1!r}".format(
+            stored_list, live_list)
+
+    # Report EVERY difference, not just the first one: a holiday that was
+    # removed changes PH and WD together, and the reader needs to see both.
+    diffs = []
+    for field in ("ph", "wo", "wd"):
+        stored = float(summary.get(field) or 0)
+        live = float(cal.get(field) or 0)
+        if abs(stored - live) > 0.001:
+            diffs.append("{0} {1:g} -> {2:g}".format(field.upper(), stored, live))
+    if diffs:
+        return "the holiday calendar changed ({0})".format(", ".join(diffs))
+    return None
+
+
+def _stale_calendar_map(summaries):
+    """{employee: reason} for every summary whose holiday calendar moved.
+
+    A row that CANNOT be checked is reported as a problem rather than
+    skipped - a guard that quietly passes the rows it failed to look at is
+    not a guard.
+    """
+    out = {}
+    for s in summaries:
+        year, month = _summary_period(s)
+        if not year or not month:
+            out[s.employee] = "the summary row has no period, so it cannot be checked"
+            continue
+        try:
+            reason = _stale_calendar(s)
+        except Exception:
+            frappe.log_error(
+                title="KG Attendance: could not check a summary row against the "
+                      "holiday calendar",
+                message=frappe.get_traceback(),
+            )
+            out[s.employee] = "the summary row could not be checked against the holiday list"
+            continue
+        if reason:
+            out[s.employee] = reason
+    return out
 
 
 def _stale_pay_input_map(summaries):

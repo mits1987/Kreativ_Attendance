@@ -77,7 +77,8 @@ def calendar_for_list(holiday_list: str, year: int, month: int) -> dict:
     return result
 
 
-def calendar_for_employee(employee: str, year: int, month: int) -> dict:
+def calendar_for_employee(employee: str, year: int, month: int,
+                          use_cache: bool = True) -> dict:
     """The WD/WO/PH breakdown for one employee-month.
 
     The calendar is cached per (holiday_list, year, month) because most
@@ -89,8 +90,15 @@ def calendar_for_employee(employee: str, year: int, month: int) -> dict:
     absent on the 1st to the 20th — those days are not working days for them.
     Without this, a mid-month joiner is charged a full month of absences and
     loses their weekly offs to the absent-deduction rule.
+
+    `use_cache=False` reads the Holiday List fresh. The readiness guard uses
+    that: a cached calendar would hide the very change the guard exists to
+    catch (a Holiday List edited after the summaries were built).
     """
     hl = resolve_holiday_list(employee)
+    if not use_cache:
+        return trim_to_tenure(calendar_for_list(hl, year, month), employee, year, month)
+
     cache_key = f"kg_cal::{hl}::{year}::{month}"
     cached = frappe.local.cache.get(cache_key) if hasattr(frappe.local, "cache") else None
     if cached:
