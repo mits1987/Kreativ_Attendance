@@ -63,7 +63,7 @@
     {
       "fieldname": "shadow_mode_html",
       "fieldtype": "HTML",
-      "options": "<div class='alert alert-warning' style='margin-top:8px'><b>Turning Shadow Mode off makes this system write real payroll documents.</b> Before doing so, reconcile at least one already-paid month using <code>bench --site &lt;site&gt; execute kreativ_attendance.attendance.reconcile.print_month --kwargs \"{'year':2026,'month':6}\"</code> and confirm every net figure matches.</div>"
+      "options": "<div class=\"alert alert-warning\" style=\"margin-top:8px\"><b>Turning Shadow Mode off makes this system write real payroll documents.</b> Before doing so, reconcile at least one already-paid month using <code>bench --site &lt;site&gt; execute kreativ_attendance.attendance.reconcile.print_month --kwargs \"&#39;year&#39;:2026,&#39;month&#39;:6}\"</code> and confirm every net figure matches.</div>"
     },
     {
       "fieldname": "calc_section",
