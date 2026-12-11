@@ -25,9 +25,46 @@ or more is an artifact of a missing punch, where an IN was left open and
 swallowed an OUT from days later. The longest shift the company says it runs
 is 30 hours, so 30 sits exactly in the empty gap between the two groups.
 """
+import json
+
 import frappe
 
 DEFAULT_MAX_SHIFT_HOURS = 30.0
+
+
+def move_field_after(doctype: str, fieldname: str, after_fieldname: str) -> bool:
+    """Put `fieldname` directly after `after_fieldname` in the form layout.
+
+    Frappe appends a field added to an existing doctype at the END of the
+    form, even when the JSON puts it somewhere else - so on a site that was
+    already migrated the new field lands in the wrong section. The
+    supported way to pin the layout is the `field_order` Property Setter,
+    the same mechanism the Customize Form screen uses when a field is
+    dragged. A fresh install reads the JSON order and needs no fix.
+
+    Returns True when the layout changed.
+    """
+    meta = frappe.get_meta(doctype, cached=False)
+    order = [f.fieldname for f in meta.fields]
+    if fieldname not in order or after_fieldname not in order:
+        return False
+    if order.index(fieldname) == order.index(after_fieldname) + 1:
+        return False
+
+    order.remove(fieldname)
+    order.insert(order.index(after_fieldname) + 1, fieldname)
+
+    frappe.make_property_setter(
+        {
+            "doctype": doctype,
+            "doctype_or_field": "DocType",
+            "property": "field_order",
+            "value": json.dumps(order),
+        },
+        is_system_generated=False,
+    )
+    frappe.clear_cache(doctype=doctype)
+    return True
 
 
 def execute():
@@ -45,13 +82,17 @@ def execute():
 
     if current > 0:
         print(f"\nMaximum Shift Length already set to {current}h - left alone.")
-        return
+    else:
+        frappe.db.set_single_value("KG Attendance Settings", "max_shift_hours",
+                                   DEFAULT_MAX_SHIFT_HOURS)
+        frappe.db.commit()
+        print(f"\nMaximum Shift Length set to {DEFAULT_MAX_SHIFT_HOURS}h.")
+        print("  An IN punch is no longer paired with an OUT more than 30 hours")
+        print("  later. A longer gap means a punch is missing in between, so the")
+        print("  pair is reported as a missing check-out instead of being credited")
+        print("  as hundreds of hours of work.")
 
-    frappe.db.set_single_value("KG Attendance Settings", "max_shift_hours",
-                               DEFAULT_MAX_SHIFT_HOURS)
-    frappe.db.commit()
-    print(f"\nMaximum Shift Length set to {DEFAULT_MAX_SHIFT_HOURS}h.")
-    print("  An IN punch is no longer paired with an OUT more than 30 hours")
-    print("  later. A longer gap means a punch is missing in between, so the")
-    print("  pair is reported as a missing check-out instead of being credited")
-    print("  as hundreds of hours of work.")
+    if move_field_after("KG Attendance Settings", "max_shift_hours",
+                        "open_shift_grace_hours"):
+        frappe.db.commit()
+        print("  Moved the field next to 'Open Shift Grace' in the settings form.")
