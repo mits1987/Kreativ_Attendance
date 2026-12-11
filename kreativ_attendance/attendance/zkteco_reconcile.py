@@ -34,7 +34,38 @@ punch is already in Frappe under a mangled id (same employee, same
 direction, inside the tolerance window). Those are not inserted - they
 would duplicate a punch the employee already has.
 
-`classify_punches` is pure, so it can be tested without a device or a site.
+ONE ID IS NOT ONE PUNCH
+-----------------------
+The id-per-punch assumption above was checked against the real ledger and it
+is FALSE on this device. Measured 2026-12-11:
+
+  * 59 transaction ids carry more than one Frappe row.
+  * 125 rows carry an id whose device time disagrees with ours, and the
+    pattern is consistent: the device re-points ONE id at the IN and then at
+    the OUT of the same employee-day.
+  * The device's transaction view for a given day is INCOMPLETE. On
+    2026-11-14 it stopped listing the OUT punch for four employees while
+    still listing their IN under the same id.
+
+So an id match does not mean the punch matches, and a disagreement does not
+mean the device corrected us. Two consequences, both implemented:
+
+  * `classify_punches` now also reports `extra_rows` - a punch we hold under
+    an id that the device's current time does not describe. Before this
+    existed that case was silently called "in sync", which is exactly how a
+    lost OUT punch hides.
+  * `classify_days` compares the two sides one EMPLOYEE-DAY at a time and
+    returns a verdict per day:
+
+        agree           same punches on both sides
+        different_times same punches, different clock times (pay-relevant)
+        ours_extra      we hold a punch the device's view lacks - the
+                        device's view is incomplete, and following it would
+                        DELETE a real punch. Never auto-apply.
+        device_extra    the device holds a punch we lack - the insert case
+
+`classify_punches` and `classify_days` are pure, so they can be tested
+without a device or a site.
 """
 import datetime as dt
 
@@ -95,7 +126,29 @@ def classify_punches(transactions, rows_by_tx, rows_by_emp, employee_by_code,
     employee_by_code: {emp_code: employee name}
 
     Returns a dict with the keys:
-        in_sync, time_edits, shadows, missing, unknown_employee
+        in_sync, time_edits, shadows, missing, unknown_employee, extra_rows
+
+    ONE DEVICE ID IS NOT ONE PHYSICAL PUNCH
+    ----------------------------------------
+    Measured on the real ledger on 2026-12-11: 59 transaction ids carry more
+    than one Frappe row, and across the whole punch history 125 rows carry an
+    id whose device time disagrees with ours. The pattern is consistent: the
+    device re-points ONE id at the IN and then at the OUT of the same
+    employee-day, so the same id serves different punches on different
+    fetches.
+
+    Consequence for the classifier: "the id is present" says nothing about
+    which punch it names. Two cases follow, and both must be visible:
+
+      time_edit   the id is present and NO row we hold matches the device
+                  time - the two views disagree about this punch.
+      extra_rows  the id is present and SOME row matches, but we ALSO hold a
+                  punch under that id the device's current time does not
+                  describe. Before this case existed it was silently called
+                  "in sync", which is exactly how a lost OUT punch hides:
+                  on 2026-11-14 the device's ledger stopped listing the OUT
+                  for four employees while still listing their IN under the
+                  same id.
     """
     result = {
         "in_sync": [],
@@ -103,6 +156,7 @@ def classify_punches(transactions, rows_by_tx, rows_by_emp, employee_by_code,
         "shadows": [],
         "missing": [],
         "unknown_employee": [],
+        "extra_rows": [],
     }
 
     for tx in transactions:
@@ -115,15 +169,32 @@ def classify_punches(transactions, rows_by_tx, rows_by_emp, employee_by_code,
 
         known = rows_by_tx.get(tx_id)
         if known:
-            stored = [row["time"] for row in known]
-            if any(abs((s - device_time).total_seconds()) < 1 for s in stored):
+            matched = []
+            unmatched = []
+            for row in known:
+                delta = abs((row["time"] - device_time).total_seconds())
+                (matched if delta < 1 else unmatched).append(row)
+
+            if matched:
                 result["in_sync"].append(tx_id)
+                for row in unmatched:
+                    result["extra_rows"].append({
+                        "tx_id": tx_id,
+                        "name": row["name"],
+                        "employee": row.get("employee"),
+                        "time": row["time"],
+                        "log_type": row.get("log_type"),
+                        "device_time": device_time,
+                        "device_state": tx.get("punch_state"),
+                    })
             else:
                 result["time_edits"].append({
                     "tx_id": tx_id,
                     "device_time": device_time,
-                    "frappe_times": stored,
+                    "device_state": tx.get("punch_state"),
+                    "frappe_times": [row["time"] for row in known],
                     "frappe_names": [row["name"] for row in known],
+                    "frappe_log_types": [row.get("log_type") for row in known],
                     "employee": known[0].get("employee"),
                 })
             continue
@@ -174,17 +245,23 @@ def classify_punches(transactions, rows_by_tx, rows_by_emp, employee_by_code,
 def _load_frappe_state(start, end):
     """What Frappe currently holds.
 
-    rows_by_tx  - every ZKTeco checkin, keyed by its device transaction id.
-                  Loaded across the WHOLE table, not just the window: the
-                  device may have edited a punch's time to outside the
-                  window, and a window-scoped lookup would then report it as
-                  missing and insert a duplicate.
+    rows_by_tx      - every ZKTeco checkin, keyed by its device transaction id.
+                      Loaded across the WHOLE table, not just the window: the
+                      device may have edited a punch's time to outside the
+                      window, and a window-scoped lookup would then report it
+                      as missing and insert a duplicate.
 
-    rows_by_emp - every checkin inside the window, any source. The shadow
-                  check must also see WhatsApp/manual punches, because those
-                  can be the punch a device transaction duplicates.
+    rows_by_emp     - every checkin inside the window, any source. The shadow
+                      check must also see WhatsApp/manual punches, because those
+                      can be the punch a device transaction duplicates.
+
+    rows_by_device  - only the DEVICE-sourced punches inside the window. The
+                      day-by-day comparison must use these: a manual punch was
+                      never claimed by the device, so counting it as "ours"
+                      would make every such day look like a dispute.
     """
     rows_by_tx = {}
+    rows_by_device = {}
     for row in frappe.db.sql(
         "SELECT name, employee, time, log_type, device_id FROM `tabEmployee Checkin` "
         "WHERE device_id LIKE '%(ZKTeco-%'",
@@ -192,6 +269,8 @@ def _load_frappe_state(start, end):
     ):
         tx_id = row["device_id"].split("ZKTeco-")[1].rstrip(")")
         rows_by_tx.setdefault(tx_id, []).append(row)
+        if start <= row["time"] < end:
+            rows_by_device.setdefault(row["employee"], []).append(row)
 
     margin = dt.timedelta(hours=SHADOW_MARGIN_HOURS)
     rows_by_emp = {}
@@ -203,7 +282,7 @@ def _load_frappe_state(start, end):
     ):
         rows_by_emp.setdefault(row["employee"], []).append(row)
 
-    return rows_by_tx, rows_by_emp
+    return rows_by_tx, rows_by_emp, rows_by_device
 
 
 def _employee_by_code(codes):
@@ -253,6 +332,99 @@ def _rebuild(employee, device_time):
         }
 
 
+def _disputed_days(verdicts):
+    """The employee-days where the device ledger and our records disagree.
+
+    A "time edit" is a punch-shaped event, but what a human has to look at is
+    a DAY: "HR-EMP-21 on 2026-11-14 - the device says his OUT never happened,
+    we say 18:10:51". One day can produce several rows, and one row can touch
+    only one day, so the day count is what the report leads with.
+
+    `agree` and `device_silent` are not disputes:
+      agree          - the two views say the same thing.
+      device_silent - the device said nothing about that day at all, which
+                       happens because its per-day ledger view is incomplete.
+                       Treating that as a dispute would bury the real ones.
+    """
+    return [v for v in (verdicts or []) if v.get("verdict") not in ("agree", "device_silent")]
+
+
+def classify_days(transactions, rows_by_emp, employee_by_code):
+    """Compare the device's punches with ours, one employee-day at a time.
+
+    The transaction id is not a punch identity on this device, so the only
+    sound unit of comparison is the employee-day. Each day gets one verdict:
+
+    agree           both sides hold the same punch times.
+    different_times both sides hold the same NUMBER of punches, but one or
+                    more times differ. The punches exist on both sides; only
+                    the clock disagrees. Human decision - this changes pay.
+    ours_extra      we hold a punch the device's view of that day does not
+                    have. The device's view is INCOMPLETE, so following it
+                    would DELETE a punch and cost the employee a shift. Never
+                    apply automatically.
+    device_extra    the device holds a punch we do not have. That is the
+                    `missing` case and it is inserted by the caller.
+    device_silent   the device said NOTHING about a day we hold punches for.
+                    This is not a disagreement - the device's ledger for a
+                    given day is known to be incomplete - but it is reported
+                    separately so it cannot hide inside `ours_extra`.
+
+    `rows_by_emp` must hold the DEVICE-SOURCED punches for the window, not
+    every punch. Manual and WhatsApp punches are a different universe: the
+    device never claimed them, so counting them here would make every such
+    day look like a dispute.
+    """
+    device = {}
+    for tx in transactions:
+        tx_id = _tx_id(tx)
+        when = _device_time(tx)
+        if not tx_id or when is None:
+            continue
+        employee = employee_by_code.get(str(tx.get("emp_code") or "").strip())
+        if not employee:
+            continue
+        device.setdefault((employee, when.date()), {})[when] = tx_id
+
+    ours = {}
+    for employee, rows in (rows_by_emp or {}).items():
+        for row in rows:
+            when = row["time"]
+            ours.setdefault((employee, when.date()), {})[when] = row
+
+    verdicts = []
+    for key in sorted(set(device) | set(ours)):
+        employee, day = key
+        d = device.get(key, {})
+        o = ours.get(key, {})
+        device_only = sorted(set(d) - set(o))
+        ours_only = sorted(set(o) - set(d))
+
+        if not d:
+            verdict = "device_silent"
+        elif not device_only and not ours_only:
+            verdict = "agree"
+        elif device_only and ours_only:
+            verdict = "different_times"
+        elif ours_only:
+            verdict = "ours_extra"
+        else:
+            verdict = "device_extra"
+
+        verdicts.append({
+            "employee": employee,
+            "date": str(day),
+            "verdict": verdict,
+            "device_times": sorted(str(t) for t in d),
+            "our_times": sorted(str(t) for t in o),
+            "device_only": [str(t) for t in device_only],
+            "our_only": [str(t) for t in ours_only],
+            "tx_ids": sorted(set(d.values())),
+            "our_names": sorted(r["name"] for r in o.values()),
+        })
+    return verdicts
+
+
 def reconcile_device_ledger(days=DEFAULT_WINDOW_DAYS, dry_run=False):
     """Compare the device ledger with Frappe and heal what is missing.
 
@@ -274,6 +446,9 @@ def reconcile_device_ledger(days=DEFAULT_WINDOW_DAYS, dry_run=False):
         "inserted": [],
         "shadows": [],
         "time_edits": [],
+        "extra_rows": [],
+        "disputed_days": [],
+        "day_verdicts": [],
         "unknown_employee": [],
         "rebuilt": [],
         "errors": [],
@@ -302,7 +477,7 @@ def reconcile_device_ledger(days=DEFAULT_WINDOW_DAYS, dry_run=False):
         report["errors"].append("The device returned no transactions for the window")
         return report
 
-    rows_by_tx, rows_by_emp = _load_frappe_state(start, end)
+    rows_by_tx, rows_by_emp, rows_by_device = _load_frappe_state(start, end)
     codes = {str(tx.get("emp_code") or "").strip() for tx in transactions}
     employee_by_code = _employee_by_code(codes)
 
@@ -316,7 +491,10 @@ def reconcile_device_ledger(days=DEFAULT_WINDOW_DAYS, dry_run=False):
     ]
     report["shadows"] = classified["shadows"]
     report["time_edits"] = classified["time_edits"]
+    report["extra_rows"] = classified["extra_rows"]
     report["unknown_employee"] = classified["unknown_employee"]
+    report["day_verdicts"] = classify_days(transactions, rows_by_device, employee_by_code)
+    report["disputed_days"] = _disputed_days(report["day_verdicts"])
 
     if dry_run:
         report["ok"] = True
@@ -383,6 +561,12 @@ def scheduled_reconcile():
                 "ok": report.get("ok"),
                 "inserted": len(report.get("inserted") or []),
                 "time_edits": len(report.get("time_edits") or []),
+                "extra_rows": len(report.get("extra_rows") or []),
+                "disputed_days": len(report.get("disputed_days") or []),
+                "device_silent_days": sum(
+                    1 for v in (report.get("day_verdicts") or [])
+                    if v.get("verdict") == "device_silent"
+                ),
                 "shadows": len(report.get("shadows") or []),
                 "errors": report.get("errors") or [],
             },
@@ -393,18 +577,33 @@ def scheduled_reconcile():
             frappe.logger().info(
                 f"ZKTeco reconcile healed {len(report['inserted'])} missing punch(es)"
             )
-        if report.get("time_edits"):
-            # Never applied automatically - it can change pay. Surface it.
+        if report.get("disputed_days"):
+            # Never applied automatically - it can change pay. And it is NOT
+            # "the device corrected us": this device re-points one transaction
+            # id at the IN and the OUT of the same employee-day, and its
+            # per-day ledger view is incomplete, so a disagreement is two
+            # views of the same day, not a proven error in ours. Surface both
+            # sides and let a human decide.
+            lines = []
+            for day in report["disputed_days"]:
+                lines.append(
+                    f"  {day['employee']} {day['date']}  [{day['verdict']}]\n"
+                    f"      device: {day['device_times']}\n"
+                    f"      ours   : {day['our_times']}"
+                )
             frappe.log_error(
-                title="ZKTeco reconcile: device edited a punch time",
-                message="The device reports a different time for a punch we already "
-                        "hold. This can change pay, so it was NOT applied "
-                        "automatically. Review:\n"
-                        + "\n".join(
-                            f"  tx={e['tx_id']} {e['employee']} device={e['device_time']} "
-                            f"frappe={e['frappe_times']}"
-                            for e in report["time_edits"]
-                        ),
+                title="ZKTeco reconcile: device ledger and our records disagree",
+                message=(
+                    f"{len(report['disputed_days'])} employee-day(s) where the device "
+                    "ledger and our punch records disagree. NOTHING was changed "
+                    "automatically - a disagreement can shorten or lengthen a shift, "
+                    "so it is a human decision. Note that this device re-points one "
+                    "transaction id at the IN and then the OUT of the same "
+                    "employee-day, and its per-day ledger view is incomplete, so an "
+                    "id match alone does not mean the punch matches and a missing "
+                    "row is not proof that our row is wrong.\n"
+                    + "\n".join(lines)
+                ),
             )
         if report.get("errors"):
             frappe.log_error(

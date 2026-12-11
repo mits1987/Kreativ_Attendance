@@ -6,7 +6,9 @@ import unittest
 from datetime import datetime, timedelta
 
 from kreativ_attendance.attendance.zkteco_reconcile import (
+    classify_days,
     classify_punches,
+    _disputed_days,
     _log_type,
     _tx_id,
 )
@@ -158,6 +160,178 @@ class TestClassifyPunches(unittest.TestCase):
         assert len(result["time_edits"]) == 1
         assert len(result["missing"]) == 1
         assert result["missing"][0]["tx_id"] == "3"
+
+    def test_extra_row_under_a_matching_id_is_not_hidden(self):
+        """The blind spot this device exposes.
+
+        The device re-points ONE transaction id at the IN and then the OUT of
+        the same employee-day. So an id can match our IN while our OUT under
+        the same id is a punch the device's current view does not describe.
+        Calling that "in sync" is how a lost OUT punch hides - on 2026-11-14
+        the device stopped listing the OUT for four employees and still
+        listed their IN under the same id.
+        """
+        t = tx("32362", "2026-11-14 10:06:12", state="0", emp_code="21")
+        result = classify_punches(
+            [t],
+            rows_by_tx={
+                "32362": [
+                    row("IN-ROW", "HR-EMP-21", datetime(2026, 11, 14, 10, 6, 12), "IN"),
+                    row("OUT-ROW", "HR-EMP-21", datetime(2026, 11, 14, 18, 10, 51), "OUT"),
+                ],
+            },
+            rows_by_emp={},
+            employee_by_code={"21": "HR-EMP-21"},
+        )
+        assert result["in_sync"] == ["32362"]
+        assert result["time_edits"] == []
+        assert len(result["extra_rows"]) == 1
+        extra = result["extra_rows"][0]
+        assert extra["name"] == "OUT-ROW"
+        assert extra["employee"] == "HR-EMP-21"
+        assert extra["time"] == datetime(2026, 11, 14, 18, 10, 51)
+        assert extra["log_type"] == "OUT"
+        assert extra["device_time"] == datetime(2026, 11, 14, 10, 6, 12)
+        assert extra["tx_id"] == "32362"
+
+    def test_a_clean_id_reports_no_extra_rows(self):
+        t = tx("1", "2026-12-07 09:20:10")
+        result = classify_punches(
+            [t],
+            rows_by_tx={"1": [row("C1", "HR-EMP-8", datetime(2026, 12, 7, 9, 20, 10), "IN")]},
+            rows_by_emp={},
+            employee_by_code={"8": "HR-EMP-8"},
+        )
+        assert result["extra_rows"] == []
+
+    def test_time_edit_carries_both_directions(self):
+        """A disagreement must show which way each side points.
+
+        The device's view is not automatically the correction: this device
+        re-points one id between the IN and the OUT of a day, so the
+        direction is what tells a human which punch moved.
+        """
+        t = tx("32381", "2026-11-14 14:02:12", state="1", emp_code="106")
+        result = classify_punches(
+            [t],
+            rows_by_tx={"32381": [row("C2", "HR-EMP-106", datetime(2026, 11, 14, 18, 2, 12), "OUT")]},
+            rows_by_emp={},
+            employee_by_code={"106": "HR-EMP-106"},
+        )
+        edit = result["time_edits"][0]
+        assert edit["device_state"] == "1"
+        assert edit["frappe_log_types"] == ["OUT"]
+        assert result["extra_rows"] == []
+
+
+class TestDisputedDays(unittest.TestCase):
+    def test_only_real_disputes_are_reported(self):
+        verdicts = [
+            {"employee": "HR-EMP-21", "date": "2026-11-14", "verdict": "ours_extra"},
+            {"employee": "HR-EMP-106", "date": "2026-11-14", "verdict": "different_times"},
+            {"employee": "HR-EMP-8", "date": "2026-12-07", "verdict": "agree"},
+            {"employee": "HR-EMP-9", "date": "2026-12-06", "verdict": "device_silent"},
+        ]
+        days = _disputed_days(verdicts)
+        assert len(days) == 2
+        assert days[0]["employee"] == "HR-EMP-21"
+        assert days[0]["verdict"] == "ours_extra"
+        assert days[1]["employee"] == "HR-EMP-106"
+        assert days[1]["verdict"] == "different_times"
+
+    def test_no_disagreement_is_no_days(self):
+        assert _disputed_days([]) == []
+
+    def test_a_clean_window_has_no_disputes(self):
+        verdicts = [{"employee": "HR-EMP-8", "date": "2026-12-07", "verdict": "agree"}]
+        assert _disputed_days(verdicts) == []
+
+
+class TestClassifyDays(unittest.TestCase):
+    """The employee-day is the only sound unit of comparison.
+
+    The device re-points one transaction id at the IN and the OUT of a day,
+    so comparing per transaction cannot say whether the device's view is
+    missing a punch or merely re-pointing one.
+    """
+
+    def _rows(self, employee, entries):
+        return {employee: [row(n, employee, t, lt) for n, t, lt in entries]}
+
+    def test_agree_when_both_sides_hold_the_same_times(self):
+        t = tx("1", "2026-11-14 10:06:12", state="0", emp_code="21")
+        result = classify_days(
+            [t],
+            self._rows("HR-EMP-21", [("C1", datetime(2026, 11, 14, 10, 6, 12), "IN")]),
+            {"21": "HR-EMP-21"},
+        )
+        assert len(result) == 1
+        assert result[0]["verdict"] == "agree"
+
+    def test_ours_extra_when_the_device_view_is_incomplete(self):
+        """The device lists the IN but not the OUT.
+
+        Following the device here would DELETE a real OUT punch and cost the
+        employee a shift - so this must never be treated as a correction.
+        """
+        t = tx("32362", "2026-11-14 10:06:12", state="0", emp_code="21")
+        result = classify_days(
+            [t],
+            self._rows("HR-EMP-21", [
+                ("C1", datetime(2026, 11, 14, 10, 6, 12), "IN"),
+                ("C2", datetime(2026, 11, 14, 18, 10, 51), "OUT"),
+            ]),
+            {"21": "HR-EMP-21"},
+        )
+        assert result[0]["verdict"] == "ours_extra"
+        assert result[0]["our_only"] == ["2026-11-14 18:10:51"]
+        assert result[0]["device_only"] == []
+
+    def test_different_times_when_both_sides_hold_the_same_punches(self):
+        """Same number of punches, different clock times - a human decision."""
+        transactions = [
+            tx("32350", "2026-11-14 08:02:07", state="0", emp_code="106"),
+            tx("32381", "2026-11-14 14:02:12", state="1", emp_code="106"),
+        ]
+        result = classify_days(
+            transactions,
+            self._rows("HR-EMP-106", [
+                ("C1", datetime(2026, 11, 14, 8, 2, 7), "IN"),
+                ("C2", datetime(2026, 11, 14, 18, 2, 12), "OUT"),
+            ]),
+            {"106": "HR-EMP-106"},
+        )
+        assert result[0]["verdict"] == "different_times"
+        assert result[0]["device_only"] == ["2026-11-14 14:02:12"]
+        assert result[0]["our_only"] == ["2026-11-14 18:02:12"]
+
+    def test_device_extra_when_the_device_has_a_punch_we_lack(self):
+        """The device has an OUT we do not have - this is the insert case."""
+        transactions = [
+            tx("1", "2026-11-26 08:00:00", state="0", emp_code="8"),
+            tx("2", "2026-11-26 18:28:52", state="1", emp_code="8"),
+        ]
+        result = classify_days(
+            transactions,
+            self._rows("HR-EMP-8", [("C1", datetime(2026, 11, 26, 8, 0, 0), "IN")]),
+            {"8": "HR-EMP-8"},
+        )
+        assert result[0]["verdict"] == "device_extra"
+        assert result[0]["device_only"] == ["2026-11-26 18:28:52"]
+        assert result[0]["our_only"] == []
+
+    def test_device_silent_is_not_a_dispute(self):
+        """The device said nothing about that day - its ledger view is
+        incomplete, so this is a gap in the device's report, not a conflict.
+        It must be visible but must not be counted as a disagreement.
+        """
+        result = classify_days(
+            [],
+            self._rows("HR-EMP-8", [("C1", datetime(2026, 11, 26, 8, 0, 0), "IN")]),
+            {"8": "HR-EMP-8"},
+        )
+        assert result[0]["verdict"] == "device_silent"
+        assert _disputed_days(result) == []
 
 
 class TestHelpers(unittest.TestCase):
