@@ -157,6 +157,16 @@ def full_pay_dates() -> set:
     return out
 
 
+def missing_punch_credits() -> str:
+    """The approved missing-punch credits, as the raw JSON string.
+
+    A case says: this employee worked this shift and one of the two punches
+    was never recorded, so the shift is credited with the assigned shift
+    hours. See attendance/missing_punch.py for the format and the rule.
+    """
+    return str(get("missing_punch_credits", "") or "")
+
+
 # ---------------------------------------------------------------------------
 # Statutory ceilings
 # ---------------------------------------------------------------------------

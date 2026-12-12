@@ -10,6 +10,27 @@ from frappe.utils.background_jobs import enqueue
 
 from kreativ_attendance.attendance.service import recalculate_period
 
+# A month rebuild is idempotent, but two rebuilds of the SAME month can
+# double the shift rows. The missing-punch credit applier inserts several
+# punches and then rebuilds the month ONCE, on purpose - this switch stops
+# every insert from queueing a rebuild of its own.
+#
+# It is a module-level switch rather than a frappe.flags key on purpose: a
+# MagicMock frappe (the hook tests) answers every flag lookup with a truthy
+# mock, which would silently switch the rebuild off everywhere.
+_skip_recalc = False
+
+
+def set_skip_recalc(skip: bool) -> bool:
+    """Turn the automatic rebuild off (and back on) around bulk inserts.
+
+    Returns the previous value, so the caller can restore it.
+    """
+    global _skip_recalc
+    previous = _skip_recalc
+    _skip_recalc = bool(skip)
+    return previous
+
 
 def on_checkin_updated(doc, method=None):
     """Triggered after any Employee Checkin save/edit — rebuild that
@@ -94,6 +115,13 @@ def on_salary_structure_assignment_validate(doc, method=None):
 
 
 def _enqueue_recalc(doc):
+    # The missing-punch credit applier inserts several punches and then
+    # rebuilds the month ONCE, on purpose. Without this switch every insert
+    # would queue its own rebuild, and two rebuilds of the same month can
+    # double the shift rows.
+    if _skip_recalc:
+        return
+
     # Deduplicate per employee-month: a 5-minute device sync inserts many
     # checkins for the same employee, and each full-month rebuild is
     # idempotent — one queued job per (employee, month) is enough. Without

@@ -177,11 +177,16 @@ def pair_checkins(
             return None
 
         # A POLICY punch was created by policy, not by a device: it is the
-        # missing half of a festival day. The work behind it is unknown, so
-        # the pair counts as ZERO natural hours - the whole assigned shift is
-        # a policy credit. See attendance/full_pay.py.
+        # missing half of a festival day, or of a shift where the device
+        # never recorded one punch. The work behind it is unknown, so the
+        # pair counts as ZERO natural hours - the whole assigned shift is a
+        # policy credit. See attendance/full_pay.py.
         policy_punch = bool(in_rec.get("policy") or out_rec.get("policy"))
         natural_seconds = 0 if policy_punch else total_seconds
+        # WHICH policy created the punch, so the shift row can say why.
+        policy_kind = None
+        if policy_punch:
+            policy_kind = in_rec.get("policy_kind") or out_rec.get("policy_kind")
 
         # Only include if IN is in target month (matches user's `if check_in.month == process_month`)
         if check_in.year == period_year and check_in.month == period_month:
@@ -194,6 +199,7 @@ def pair_checkins(
                 "total_seconds": total_seconds,
                 "natural_seconds": natural_seconds,
                 "policy_punch": policy_punch,
+                "policy_kind": policy_kind,
                 "overtime_seconds": overtime_seconds,
                 "shift_date": check_in.date(),
             })

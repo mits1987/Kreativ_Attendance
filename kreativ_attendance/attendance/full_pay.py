@@ -64,6 +64,19 @@ Pure - no Frappe import - so it can be unit-tested without a site.
 # mistakes a policy punch for device truth.
 POLICY_DEVICE_ID = "Manual - Assigned Shift (pay-full)"
 
+# The device_id written on the missing half of a shift where the device and
+# the employee both agree one punch was lost: the employee has the other
+# half, the other half never reached us, and the company pays the ASSIGNED
+# shift instead of letting a dropped punch silently cost the employee a day.
+#
+# Same treatment as the festival day, different reason - which is why the
+# note on the shift row says which of the two it was.
+MISSING_PUNCH_DEVICE_ID = "Manual - Assigned Shift (missing punch)"
+
+# Every device_id that marks a punch as created by policy rather than by a
+# device.
+POLICY_DEVICE_IDS = (POLICY_DEVICE_ID, MISSING_PUNCH_DEVICE_ID)
+
 # The note written on a credited shift row, so anyone reading the shift can
 # see WHY the hours do not match the punches.
 NOTE = (
@@ -71,10 +84,29 @@ NOTE = (
     "({hours:.0f}h) instead of the {actual:.2f}h the punches show."
 )
 
+MISSING_PUNCH_NOTE = (
+    "Assigned-shift credit: one punch of this shift was never recorded, so "
+    "the shift is credited to the assigned shift hours ({hours:.0f}h) "
+    "instead of the {actual:.2f}h the punches show."
+)
+
 
 def is_policy_device(device_id) -> bool:
     """True when the punch was created by policy, not by a device."""
-    return str(device_id or "").strip() == POLICY_DEVICE_ID
+    return str(device_id or "").strip() in POLICY_DEVICE_IDS
+
+
+def policy_kind(device_id):
+    """Which policy created this punch: "festival" or "missing_punch".
+
+    None when the punch is not a policy punch at all.
+    """
+    device_id = str(device_id or "").strip()
+    if device_id == MISSING_PUNCH_DEVICE_ID:
+        return "missing_punch"
+    if device_id == POLICY_DEVICE_ID:
+        return "festival"
+    return None
 
 
 def credit_shift(total_seconds: int, standard_seconds: int, full_pay: bool = False,
@@ -115,9 +147,15 @@ def credit_shift(total_seconds: int, standard_seconds: int, full_pay: bool = Fal
     return standard_seconds, natural_seconds, 0, True
 
 
-def credit_note(total_seconds: int, standard_seconds: int) -> str:
-    """The note stored on a credited shift row."""
-    return NOTE.format(
+def credit_note(total_seconds: int, standard_seconds: int, kind: str = None) -> str:
+    """The note stored on a credited shift row.
+
+    `kind` says WHICH policy paid for the shift:
+        "festival"      a festival day (the date rule or a festival policy punch)
+        "missing_punch" one punch of the shift was never recorded
+    """
+    template = MISSING_PUNCH_NOTE if kind == "missing_punch" else NOTE
+    return template.format(
         hours=standard_seconds / 3600.0,
         actual=total_seconds / 3600.0,
     )

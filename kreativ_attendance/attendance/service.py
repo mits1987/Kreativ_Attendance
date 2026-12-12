@@ -9,7 +9,12 @@ from datetime import datetime, timedelta
 import frappe
 from frappe.utils import get_datetime
 
-from kreativ_attendance.attendance.full_pay import credit_note, credit_shift
+from kreativ_attendance.attendance.full_pay import (
+    credit_note,
+    credit_shift,
+    is_policy_device,
+    policy_kind,
+)
 from kreativ_attendance.attendance.pairing import (
     pair_checkins,
     format_hhmm,
@@ -105,8 +110,6 @@ def fetch_checkins_for_period(start: datetime, end: datetime, employee: str = No
 
 def _serialize_checkin_for_pairing(checkins):
     """Convert DB rows to format expected by pure pair_checkins()."""
-    from kreativ_attendance.attendance.full_pay import is_policy_device
-
     out = []
     for c in checkins:
         ct = c["time"]
@@ -120,9 +123,12 @@ def _serialize_checkin_for_pairing(checkins):
             "employee": c.get("employee"),
             "employee_name": c.get("employee_name"),
             "device_id": c.get("device_id"),
-            # A punch created by policy (the missing half of a festival day)
-            # is not device truth - the pairing engine counts it as no work.
+            # A punch created by policy (the missing half of a festival day,
+            # or of a shift where the device never recorded one punch) is not
+            # device truth - the pairing engine counts it as no work.
             "policy": is_policy_device(c.get("device_id")),
+            # WHICH policy created it, so the shift row can say why.
+            "policy_kind": policy_kind(c.get("device_id")),
         })
     return out
 
@@ -190,6 +196,13 @@ def create_shift_record(employee, paired_shift) -> str:
     )
     credited_seconds = max(0, worked_seconds - natural_seconds)
 
+    # WHY the hours do not match the punches, written on the row.
+    #   "festival"      a festival day (the date rule or a festival policy punch)
+    #   "missing_punch" one punch of the shift was never recorded
+    kind = paired_shift.get("policy_kind")
+    if not kind and paired_shift.get("full_pay"):
+        kind = "festival"
+
     doc = frappe.get_doc({
         "doctype": DOCTYPE,
         "employee": employee,
@@ -209,7 +222,7 @@ def create_shift_record(employee, paired_shift) -> str:
         "anomaly_reason": "" if paired_shift.get("check_out_time") else "missing_checkout",
         # A credited shift is not the punch record - say so on the row.
         "manual_correction": 1 if credited else 0,
-        "verification_note": credit_note(total_seconds, standard_seconds) if credited else "",
+        "verification_note": credit_note(total_seconds, standard_seconds, kind) if credited else "",
     })
     doc.insert(ignore_permissions=True)
     return doc.name
@@ -485,3 +498,177 @@ def create_checkin(employee: str, log_type: str, time: datetime = None) -> dict:
     recalculate_for_checkin(doc.name)
 
     return {"name": doc.name, "time": doc.time, "log_type": doc.log_type}
+
+
+# ---------------------------------------------------------------------------
+# Approved missing-punch credits
+# ---------------------------------------------------------------------------
+
+def apply_missing_punch_credits(year: int, month: int, dry_run: bool = False) -> dict:
+    """Create the approved missing-punch credits for a period.
+
+    A case in `KG Attendance Settings.missing_punch_credits` says: this
+    employee worked this shift, and one of the two punches was never
+    recorded. The missing half is added as a POLICY punch, so the pairing
+    engine rebuilds the shift from it every time the month is recalculated
+    and the credit can never fall off.
+
+    See attendance/missing_punch.py for the rule and the registry format.
+
+    SAFETY
+    ------
+    * The punch that DID arrive must still be there, pointing the other
+      way. A case whose known punch has gone is reported as `unresolved`
+      and NOTHING is created - a credit must never be invented.
+    * The assigned shift hours come from the LIVE Employee record, so a
+      changed `working_hours` moves the synthetic punch with it. The
+      registry's hours are only a warning.
+    * Running it twice creates nothing the second time: a policy punch
+      that already exists is skipped.
+    """
+    from kreativ_attendance.attendance import settings as kg_settings
+    from kreativ_attendance.attendance.full_pay import MISSING_PUNCH_DEVICE_ID
+    from kreativ_attendance.attendance.missing_punch import (
+        case_key,
+        cases_for_period,
+        known_direction,
+        parse_cases,
+        synthetic_time,
+    )
+
+    year, month = int(year), int(month)
+    cases = cases_for_period(parse_cases(kg_settings.missing_punch_credits()), year, month)
+
+    standard_map = build_standard_hours_map()
+
+    report = {
+        "period": f"{year}-{month:02d}",
+        "cases": len(cases),
+        "created": [],
+        "skipped": [],
+        "unresolved": [],
+        "warnings": [],
+        "months": [],
+    }
+    if not cases:
+        return report
+
+    months = set()
+    created = False
+
+    # The rebuild is done ONCE, on purpose, at the end. The after_insert
+    # hook of Employee Checkin queues a rebuild of its own, and two
+    # rebuilds of the same month can double the shift rows.
+    from kreativ_attendance.attendance import hooks as kg_hooks
+
+    previous_skip = kg_hooks.set_skip_recalc(True)
+    try:
+        for case in cases:
+            key = case_key(case)
+            employee = case["employee"]
+
+            assigned_seconds = standard_map.get(employee)
+            if not assigned_seconds:
+                report["unresolved"].append({
+                    "case": key, "employee": employee,
+                    "why": "the employee has no assigned shift hours",
+                })
+                continue
+
+            hours = assigned_seconds / 3600.0
+            if abs(hours - float(case["hours"])) > 0.001:
+                report["warnings"].append({
+                    "case": key, "employee": employee,
+                    "why": f"the assigned shift hours changed from "
+                           f"{case['hours']:g}h to {hours:g}h - the live value was used",
+                })
+
+            known = case["known_dt"]
+            when = synthetic_time({**case, "hours": hours})
+            direction = case["direction"]
+
+            # The punch that DID arrive must still be there, pointing the
+            # other way. Without it the case cannot be applied safely.
+            known_rows = frappe.db.sql(
+                """SELECT name, time, log_type FROM `tabEmployee Checkin`
+                   WHERE employee=%s AND time BETWEEN %s AND %s""",
+                (employee, known - timedelta(seconds=2), known + timedelta(seconds=2)),
+                as_dict=True,
+            )
+            wanted = known_direction(case)
+            if not [r for r in known_rows if str(r["log_type"]).upper() == wanted]:
+                report["unresolved"].append({
+                    "case": key, "employee": employee,
+                    "why": f"the punch that arrived ({known:%Y-%m-%d %H:%M:%S} {wanted}) "
+                           f"is not on this site",
+                })
+                continue
+
+            # Idempotency: a policy punch for the same moment is already there.
+            existing = frappe.db.sql(
+                """SELECT name FROM `tabEmployee Checkin`
+                   WHERE employee=%s AND device_id=%s AND log_type=%s
+                     AND time BETWEEN %s AND %s""",
+                (employee, MISSING_PUNCH_DEVICE_ID, direction,
+                 when - timedelta(seconds=2), when + timedelta(seconds=2)),
+                as_dict=True,
+            )
+            if existing:
+                report["skipped"].append({
+                    "case": key, "employee": employee,
+                    "why": "the credit is already applied",
+                    "checkin": existing[0]["name"],
+                })
+                continue
+
+            if dry_run:
+                report["created"].append({
+                    "case": key, "employee": employee,
+                    "direction": direction,
+                    "time": when.strftime("%Y-%m-%d %H:%M:%S"),
+                    "hours": hours,
+                })
+                continue
+
+            doc = frappe.get_doc({
+                "doctype": "Employee Checkin",
+                "employee": employee,
+                "time": when,
+                "log_type": direction,
+                "device_id": MISSING_PUNCH_DEVICE_ID,
+                "skip_auto_attendance": 1,
+            })
+            doc.insert(ignore_permissions=True)
+            created = True
+
+            report["created"].append({
+                "case": key, "employee": employee,
+                "direction": direction,
+                "time": when.strftime("%Y-%m-%d %H:%M:%S"),
+                "hours": hours,
+                "checkin": doc.name,
+            })
+            months.add((when.year, when.month))
+            months.add((known.year, known.month))
+    finally:
+        kg_hooks.set_skip_recalc(previous_skip)
+
+    if dry_run or not created:
+        report["months"] = sorted(f"{y}-{m:02d}" for y, m in months)
+        return report
+
+    frappe.db.commit()
+
+    # Rebuild every month the credit touches, so the shift rows and the
+    # summary agree with the punches again.
+    for (y, m) in sorted(months):
+        res = recalculate_period(y, m)
+        report["months"].append(f"{y}-{m:02d}")
+        report.setdefault("rebuilds", []).append({
+            "period": f"{y}-{m:02d}",
+            "employees": res.get("employees"),
+            "paired": res.get("paired"),
+            "anomalies": res.get("anomalies"),
+        })
+
+    return report

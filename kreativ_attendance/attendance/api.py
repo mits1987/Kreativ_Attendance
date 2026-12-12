@@ -17,6 +17,12 @@ from kreativ_attendance.attendance.service import (
 from kreativ_attendance.attendance.service import (
     recalculate_for_checkin as _service_recalculate_for_checkin,
 )
+# Alias: this module defines a whitelisted function with the same name below.
+# Without the alias the endpoint would shadow the import and call itself
+# (infinite recursion).
+from kreativ_attendance.attendance.service import (
+    apply_missing_punch_credits as _service_apply_missing_punch_credits,
+)
 
 ALLOWED_ROLES = ("System Manager", "HR Manager", "HR User")
 
@@ -155,6 +161,30 @@ def recalculate_employee(emp: str = None, year: int = None, month: int = None) -
     if not emp or not year or not month:
         frappe.throw(_("Employee, year and month are all required"))
     return recalculate_employee_for_period(emp_id=emp, year=int(year), month=int(month))
+
+
+@frappe.whitelist()
+def apply_missing_punch_credits(year: int = None, month: int = None,
+                                dry_run: int = 0) -> dict:
+    """Apply the approved missing-punch credits of a period.
+
+    A case in `KG Attendance Settings.missing_punch_credits` says: this
+    employee worked this shift and one of the two punches was never
+    recorded, so the shift is credited with the assigned shift hours. The
+    missing half is created as a policy punch and the month is rebuilt, so
+    the credit survives every later rebuild.
+
+    See attendance/missing_punch.py for the rule.
+    """
+    frappe.only_for(ALLOWED_ROLES)
+    if not year or not month:
+        frappe.throw(_("Both year and month are required"))
+    year = int(year)
+    month = int(month)
+    if not (1 <= month <= 12):
+        frappe.throw(_("Month must be between 1 and 12"))
+    return _service_apply_missing_punch_credits(year=year, month=month,
+                                                 dry_run=bool(int(dry_run or 0)))
 
 
 @frappe.whitelist()
