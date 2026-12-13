@@ -19,3 +19,14 @@ class ZKTecoConfig(Document):
 		from kreativ_attendance.attendance.zkteco_sync import test_connection
 
 		return test_connection()
+
+	@frappe.whitelist()
+	def sync_profile_photos(self):
+		"""Fetch every device face photo onto its Employee (and the Employee's User).
+
+		The button on the form calls the DOCUMENT method (same reason as
+		`test_connection` above), so this must live on the document class.
+		"""
+		from kreativ_attendance.attendance.zkteco_photos import sync_profile_photos
+
+		return sync_profile_photos()

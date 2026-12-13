@@ -498,6 +498,26 @@ def auto_create_employee_from_transaction(transaction):
             "ZKTeco Auto-Creation"
         )
 
+        # The face photo lives in the device's own photo table, not in the
+        # roster, so it has to be fetched separately. `fresh=True` because a
+        # person hired an hour ago is not in a photo index that was cached an
+        # hour ago. A failure here must never undo the employee that was just
+        # created.
+        try:
+            from kreativ_attendance.attendance.zkteco_photos import sync_employee_photo
+
+            photo_status = sync_employee_photo(emp.name, emp_code, cfg, roster, fresh=True)
+            if photo_status == "updated":
+                frappe.log_error(
+                    f"Attached the device profile photo to {emp.name} ({employee_name})",
+                    "ZKTeco Auto-Creation",
+                )
+        except Exception as e:
+            frappe.log_error(
+                f"Could not attach the device profile photo for {emp.name}: {e}",
+                "ZKTeco Auto-Creation",
+            )
+
         return emp.name
 
     except Exception as e:

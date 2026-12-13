@@ -29,7 +29,11 @@
   "auto_create_user",
   "column_break_autoprov",
   "auto_create_lookback_days",
-  "auto_create_ignore_codes"
+  "auto_create_ignore_codes",
+  "sync_profile_photos_section",
+  "sync_profile_photos",
+  "column_break_photos",
+  "sync_profile_photos_now"
  ],
  "fields": [
   {
@@ -176,6 +180,29 @@
    "fieldname": "auto_create_ignore_codes",
    "fieldtype": "Small Text",
    "label": "Auto-Create Ignore Codes"
+  },
+  {
+   "fieldname": "sync_profile_photos_section",
+   "fieldtype": "Section Break",
+   "label": "Profile Pictures"
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:doc.enable_sync==1;",
+   "description": "Fetch each employee's face photo from the device (biophoto table) onto the Employee and its linked User. Runs daily and whenever a new employee is auto-created.",
+   "fieldname": "sync_profile_photos",
+   "fieldtype": "Check",
+   "label": "Sync Profile Photos"
+  },
+  {
+   "fieldname": "column_break_photos",
+   "fieldtype": "Column Break"
+  },
+  {
+   "depends_on": "eval:doc.enable_sync==1;",
+   "fieldname": "sync_profile_photos_now",
+   "fieldtype": "Button",
+   "label": "Sync Profile Photos Now"
   }
  ],
  "grid_page_length": 50,

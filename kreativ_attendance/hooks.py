@@ -25,7 +25,14 @@ override_whitelisted_methods = {
 
 # DocType list_js
 doctype_list_js = {
-    "KG Employee Attendance Shift": "public/js/kg_employee_attendance_shift_list.js"
+    "KG Employee Attendance Shift": "public/js/kg_employee_attendance_shift_list.js",
+    # Face photos in the list rows. Frappe's list grid has no slot for an
+    # `Attach Image` field, so the thumbnail is drawn by a tiny client-side
+    # hook. The photo value is already part of every row's payload, so this
+    # costs no extra server call. Only sites with the ZKTeco device have this
+    # app installed, so production is unaffected.
+    "Employee": "public/js/zkteco_photo_list.js",
+    "User": "public/js/zkteco_photo_list.js",
 }
 
 # DocType form_js
@@ -86,6 +93,13 @@ scheduler_events = {
         # the close on the 2nd of the following month at 10:00.
         "0 7 * * *": [
             "kreativ_attendance.attendance.zkteco_reconcile.scheduled_reconcile",
+        ],
+        # The face photos live in the device's own photo table, not in the
+        # personnel roster, so they need their own daily pull. A new hire gets
+        # their picture the moment the employee is auto-created; this job
+        # catches the ones that changed later and backfills the rest.
+        "15 6 * * *": [
+            "kreativ_attendance.attendance.zkteco_photos.scheduled_photo_sync",
         ],
     },
     "hourly": [
