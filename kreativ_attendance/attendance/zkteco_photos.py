@@ -367,6 +367,43 @@ def _set_user_image(employee, user_id, url):
     return True
 
 
+def _photo_source_field_available():
+    """The Employee.photo_source column belongs to the Aadhaar QR feature
+    (gravures_custom) and only exists on a site where that feature is on."""
+    if not hasattr(frappe.local, "zkteco_photo_source_field"):
+        frappe.local.zkteco_photo_source_field = frappe.db.has_column("Employee", "photo_source")
+    return frappe.local.zkteco_photo_source_field
+
+
+def _photo_managed_elsewhere(employee):
+    """True when the picture on the Employee must not be touched by the device.
+
+    The Aadhaar QR feature (gravures_custom) puts the official Aadhaar photo
+    on the Employee and marks it with Employee.photo_source = "Aadhaar". The
+    device must never overwrite that: the Aadhaar picture was put there on
+    purpose, and it is the one the company trusts.
+    """
+    if not _photo_source_field_available():
+        return False
+    try:
+        return frappe.db.get_value("Employee", employee, "photo_source") == "Aadhaar"
+    except Exception:
+        return False
+
+
+def _remember_photo_source(employee):
+    """Note that the picture on the Employee is the device's picture."""
+    if not _photo_source_field_available():
+        return
+    try:
+        current = frappe.db.get_value("Employee", employee, "photo_source")
+        if current:
+            return
+        frappe.db.set_value("Employee", employee, "photo_source", "ZKTeco", update_modified=False)
+    except Exception:
+        pass
+
+
 def sync_employee_photo(employee, emp_code, cfg=None, roster=None, dry_run=False, fresh=False):
     """Put the device's photo for ``emp_code`` onto ``employee``.
 
@@ -376,9 +413,17 @@ def sync_employee_photo(employee, emp_code, cfg=None, roster=None, dry_run=False
 
     Returns one of: ``updated``, ``unchanged``, ``no_photo``, ``name_mismatch``,
     ``device_name_conflict``, ``download_failed`` or ``error``.
+
+    ``aadhaar_managed`` means the Employee carries the Aadhaar photo (the
+    photo_source field of the Aadhaar QR feature) and the device picture was
+    left alone.
     """
     cfg = cfg or frappe.get_single("ZKTeco Config")
     emp_code = str(emp_code or "").strip()
+
+    # An Aadhaar photo on the Employee wins over the device's picture.
+    if _photo_managed_elsewhere(employee):
+        return "aadhaar_managed"
 
     try:
         photos = get_device_photos(cfg, use_cache=not fresh)
@@ -461,6 +506,7 @@ def sync_employee_photo(employee, emp_code, cfg=None, roster=None, dry_run=False
 
     _set_user_image(employee, user_id, url)
     _remember_stamp(employee, device_stamp, photo.get("bio_photo"))
+    _remember_photo_source(employee)
 
     _delete_superseded_photos(employee, file_doc.file_name)
 
