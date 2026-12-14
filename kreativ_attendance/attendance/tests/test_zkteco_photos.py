@@ -38,17 +38,37 @@ def _make_jpeg(shade=0):
 JPEG = _make_jpeg(10)
 JPEG_CHANGED = _make_jpeg(200)
 
+# Every Employee this file creates is named with this prefix. A real employee
+# can never be called TESTZKTECO*, so the cleanup below can find every row it
+# made - including the ones where the photo was REFUSED and no photo path was
+# ever written. An earlier version of this file used real employee names
+# ("UMESHBHAI CHAUHAN", "GAUTAM KUMAR") and cleaned up only on the mock
+# photo path, so the rows where the photo was refused survived every run.
+TEST_NAME_PREFIX = "TESTZKTECO"
+
+
+def _person(tag, last="ALPHA"):
+    """A first/last name pair that can never belong to a real employee."""
+    return f"{TEST_NAME_PREFIX}{tag}", last
+
 
 def _clean_up_test_rows():
     """Remove the rows a previous run of this file left behind.
 
     `sync_employee_photo` commits, so a rolled-back test transaction does not
-    undo everything it wrote. The test rows are the ones whose photo path is
-    the MOCK path - a real device path always starts with the company's id
-    ("biophoto/6b969e80..."), the tests use "biophoto/x/...".
+    undo everything it wrote. Two markers are used, because either one alone
+    misses rows:
+
+    - the Employee NAME (TESTZKTECO*) - catches every row, including the ones
+      where the photo was refused and no photo path was written;
+    - the MOCK photo path ("biophoto/x/...") - a real device path always
+      starts with the company's id ("biophoto/6b969e80..."), so this catches
+      a row that somehow ended up with a picture but a different name.
     """
     for name, image in frappe.db.sql(
-        "SELECT name, image FROM `tabEmployee` WHERE zkteco_photo_path LIKE 'biophoto/x/%%'"
+        """SELECT name, image FROM `tabEmployee`
+           WHERE employee_name LIKE %s OR zkteco_photo_path LIKE 'biophoto/x/%%'""",
+        (f"{TEST_NAME_PREFIX}%",),
     ):
         if image:
             for (file_name,) in frappe.db.sql(
@@ -290,16 +310,17 @@ class TestNameSafety(unittest.TestCase):
         return emp.name
 
     def test_a_mismatched_name_is_refused(self):
-        emp = self._employee("TEST-PHOTO-A", "GAUTAM KUMAR")
+        first, last = _person("A")
+        emp = self._employee("TEST-PHOTO-A", f"{first} {last}")
         photos = {
             "120": {
                 "emp_code": "120",
                 "bio_photo": "biophoto/x/120.jpg",
-                "first_name": "GAUTAM",
-                "last_name": "MAHTO",
+                "first_name": "SOMEONE",
+                "last_name": "ELSE",
             }
         }
-        roster = {"120": {"first_name": "GAUTAM", "last_name": "MAHTO"}}
+        roster = {"120": {"first_name": "SOMEONE", "last_name": "ELSE"}}
         cfg = frappe._dict(server_ip="10.0.0.1", server_port="8081")
 
         with patch.object(zkteco_photos, "get_device_photos", return_value=photos), \
@@ -313,13 +334,14 @@ class TestNameSafety(unittest.TestCase):
     def test_a_conflict_between_the_photo_table_and_the_roster_is_refused(self):
         """Two different device tables disagreeing about who this is means
         something is wrong upstream - the picture cannot be trusted."""
-        emp = self._employee("TEST-PHOTO-B", "UMESHBHAI CHAUHAN")
+        first, last = _person("B")
+        emp = self._employee("TEST-PHOTO-B", f"{first} {last}")
         photos = {
             "137": {
                 "emp_code": "137",
                 "bio_photo": "biophoto/x/137.jpg",
-                "first_name": "UMESHBHAI",
-                "last_name": "CHAUHAN",
+                "first_name": first,
+                "last_name": last,
             }
         }
         roster = {"137": {"first_name": "TOTALLY", "last_name": "DIFFERENT"}}
@@ -333,16 +355,17 @@ class TestNameSafety(unittest.TestCase):
         dl.assert_not_called()
 
     def test_a_matching_name_is_accepted(self):
-        emp = self._employee("TEST-PHOTO-C", "UMESHBHAI CHAUHAN")
+        first, last = _person("C")
+        emp = self._employee("TEST-PHOTO-C", f"{first} {last}")
         photos = {
             "137": {
                 "emp_code": "137",
                 "bio_photo": "biophoto/x/137.jpg",
-                "first_name": "UMESHBHAI",
-                "last_name": "CHAUHAN",
+                "first_name": first,
+                "last_name": last,
             }
         }
-        roster = {"137": {"first_name": "UMESHBHAI", "last_name": "CHAUHAN"}}
+        roster = {"137": {"first_name": first, "last_name": last}}
         cfg = frappe._dict(server_ip="10.0.0.1", server_port="8081")
 
         with patch.object(zkteco_photos, "get_device_photos", return_value=photos), \
@@ -353,26 +376,27 @@ class TestNameSafety(unittest.TestCase):
         self.assertTrue(frappe.db.get_value("Employee", emp, "image"))
 
     def test_the_second_run_changes_nothing(self):
-        emp = self._employee("TEST-PHOTO-D", "UMESHBHAI CHAUHAN")
+        first, last = _person("D")
+        emp = self._employee("TEST-PHOTO-D", f"{first} {last}")
         photos = {
             "137": {
                 "emp_code": "137",
                 "bio_photo": "biophoto/x/137.jpg",
-                "first_name": "UMESHBHAI",
-                "last_name": "CHAUHAN",
+                "first_name": first,
+                "last_name": last,
             }
         }
-        roster = {"137": {"first_name": "UMESHBHAI", "last_name": "CHAUHAN"}}
+        roster = {"137": {"first_name": first, "last_name": last}}
         cfg = frappe._dict(server_ip="10.0.0.1", server_port="8081")
 
         with patch.object(zkteco_photos, "get_device_photos", return_value=photos), \
              patch.object(zkteco_photos, "download_photo", return_value=JPEG):
-            first = zkteco_photos.sync_employee_photo(emp, "137", cfg, roster)
+            first_status = zkteco_photos.sync_employee_photo(emp, "137", cfg, roster)
             image_after_first = frappe.db.get_value("Employee", emp, "image")
-            second = zkteco_photos.sync_employee_photo(emp, "137", cfg, roster)
+            second_status = zkteco_photos.sync_employee_photo(emp, "137", cfg, roster)
 
-        self.assertEqual(first, "updated")
-        self.assertEqual(second, "unchanged")
+        self.assertEqual(first_status, "updated")
+        self.assertEqual(second_status, "unchanged")
         self.assertEqual(frappe.db.get_value("Employee", emp, "image"), image_after_first)
 
     def test_an_unchanged_photo_is_NOT_downloaded_again(self):
@@ -383,17 +407,18 @@ class TestNameSafety(unittest.TestCase):
         if not zkteco_photos._photo_fields_available():
             self.skipTest("the photo tracking fields are not on this site yet")
 
-        emp = self._employee("TEST-PHOTO-E", "UMESHBHAI CHAUHAN")
+        first, last = _person("E")
+        emp = self._employee("TEST-PHOTO-E", f"{first} {last}")
         photos = {
             "137": {
                 "emp_code": "137",
                 "bio_photo": "biophoto/x/137.jpg",
-                "first_name": "UMESHBHAI",
-                "last_name": "CHAUHAN",
+                "first_name": first,
+                "last_name": last,
                 "register_time": "2026-12-13 18:00:40",
             }
         }
-        roster = {"137": {"first_name": "UMESHBHAI", "last_name": "CHAUHAN"}}
+        roster = {"137": {"first_name": first, "last_name": last}}
         cfg = frappe._dict(server_ip="10.0.0.1", server_port="8081")
 
         with patch.object(zkteco_photos, "get_device_photos", return_value=photos), \
@@ -422,17 +447,18 @@ class TestNameSafety(unittest.TestCase):
         if not zkteco_photos._photo_fields_available():
             self.skipTest("the photo tracking fields are not on this site yet")
 
-        emp = self._employee("TEST-PHOTO-F", "UMESHBHAI CHAUHAN")
+        first, last = _person("F")
+        emp = self._employee("TEST-PHOTO-F", f"{first} {last}")
         photos = {
             "137": {
                 "emp_code": "137",
                 "bio_photo": "biophoto/x/137.jpg",
-                "first_name": "UMESHBHAI",
-                "last_name": "CHAUHAN",
+                "first_name": first,
+                "last_name": last,
                 "register_time": "2026-12-13 18:00:40",
             }
         }
-        roster = {"137": {"first_name": "UMESHBHAI", "last_name": "CHAUHAN"}}
+        roster = {"137": {"first_name": first, "last_name": last}}
         cfg = frappe._dict(server_ip="10.0.0.1", server_port="8081")
 
         with patch.object(zkteco_photos, "get_device_photos", return_value=photos), \
@@ -466,13 +492,13 @@ class TestEmployeeAndUser(unittest.TestCase):
         _clean_up_test_rows()
 
     def test_the_picture_lands_on_the_employee_and_on_the_linked_user(self):
-        employee_name = "TEST PICTURE USER"
+        employee_name = f"{TEST_NAME_PREFIX} PICTURE USER"
         email = f"test.picture.user+{frappe.generate_hash(length=6)}@kreativ.com"
         user = frappe.get_doc(
             {
                 "doctype": "User",
                 "email": email,
-                "first_name": "TEST",
+                "first_name": TEST_NAME_PREFIX,
                 "last_name": "PICTURE USER",
                 "enabled": 1,
                 "send_welcome_email": 0,
@@ -483,7 +509,7 @@ class TestEmployeeAndUser(unittest.TestCase):
             {
                 "doctype": "Employee",
                 "employee_name": employee_name,
-                "first_name": "TEST",
+                "first_name": TEST_NAME_PREFIX,
                 "last_name": "PICTURE USER",
                 "gender": "Other",
                 "date_of_birth": "1990-01-01",
@@ -497,11 +523,11 @@ class TestEmployeeAndUser(unittest.TestCase):
             "137": {
                 "emp_code": "137",
                 "bio_photo": "biophoto/x/137.jpg",
-                "first_name": "TEST",
+                "first_name": TEST_NAME_PREFIX,
                 "last_name": "PICTURE USER",
             }
         }
-        roster = {"137": {"first_name": "TEST", "last_name": "PICTURE USER"}}
+        roster = {"137": {"first_name": TEST_NAME_PREFIX, "last_name": "PICTURE USER"}}
         cfg = frappe._dict(server_ip="10.0.0.1", server_port="8081")
 
         with patch.object(zkteco_photos, "get_device_photos", return_value=photos), \
