@@ -266,9 +266,21 @@ def download_photo(cfg, bio_photo):
     return None
 
 
+def _device_photo_url(employee):
+    """The picture the device has for this employee.
+
+    On a site where the Aadhaar QR feature is on, the device picture is kept
+    in its own field, so it can be compared with the device even while the
+    Aadhaar picture is the one on show.
+    """
+    if _zkteco_photo_field_available():
+        return frappe.db.get_value("Employee", employee, "zkteco_photo")
+    return frappe.db.get_value("Employee", employee, "image")
+
+
 def _current_image_hash(employee):
     """content_hash of the picture currently on the Employee (None if there is none)."""
-    url = frappe.db.get_value("Employee", employee, "image")
+    url = _device_photo_url(employee)
     if not url:
         return None, None
     file_row = frappe.db.get_value(
@@ -346,6 +358,11 @@ def _delete_superseded_photos(employee, keep_file_name):
             "User", {"user_image": row.file_url}
         ):
             continue
+        # the picture may be kept aside for the HR manager to choose from
+        if _zkteco_photo_field_available() and frappe.db.exists(
+            "Employee", {"zkteco_photo": row.file_url}
+        ):
+            continue
         frappe.delete_doc("File", row.name, ignore_permissions=True)
         removed.append(row.file_name)
     return removed
@@ -375,31 +392,65 @@ def _photo_source_field_available():
     return frappe.local.zkteco_photo_source_field
 
 
-def _photo_managed_elsewhere(employee):
-    """True when the picture on the Employee must not be touched by the device.
+def _zkteco_photo_field_available():
+    """The Employee.zkteco_photo column belongs to the Aadhaar QR feature
+    (gravures_custom) and only exists on a site where that feature is on.
 
-    The Aadhaar QR feature (gravures_custom) puts the official Aadhaar photo
-    on the Employee and marks it with Employee.photo_source = "Aadhaar". The
-    device must never overwrite that: the Aadhaar picture was put there on
-    purpose, and it is the one the company trusts.
+    On such a site the device picture is kept separately from the picture
+    that is on show, so the HR manager can choose between the two.
     """
+    if not hasattr(frappe.local, "zkteco_photo_field"):
+        frappe.local.zkteco_photo_field = frappe.db.has_column("Employee", "zkteco_photo")
+    return frappe.local.zkteco_photo_field
+
+
+def _photo_source(employee):
+    """Which picture of this employee is the official one."""
     if not _photo_source_field_available():
-        return False
+        return ""
     try:
-        return frappe.db.get_value("Employee", employee, "photo_source") == "Aadhaar"
+        return frappe.db.get_value("Employee", employee, "photo_source") or ""
     except Exception:
-        return False
+        return ""
 
 
-def _remember_photo_source(employee):
+def _device_photo_may_be_shown(employee):
+    """True when the device picture may replace the one on show.
+
+    It may, unless the HR manager picked the Aadhaar picture or a picture
+    somebody uploaded by hand.
+    """
+    source = _photo_source(employee)
+    if source in ("", "ZKTeco"):
+        return True
+    if source == "Aadhaar":
+        # an Aadhaar picture that is not there cannot be protected
+        if not frappe.db.has_column("Employee", "aadhaar_photo"):
+            return False
+        return not frappe.db.get_value("Employee", employee, "aadhaar_photo")
+    return False
+
+
+def _remember_photo_source(doc):
     """Note that the picture on the Employee is the device's picture."""
     if not _photo_source_field_available():
         return
     try:
-        current = frappe.db.get_value("Employee", employee, "photo_source")
-        if current:
-            return
-        frappe.db.set_value("Employee", employee, "photo_source", "ZKTeco", update_modified=False)
+        if not doc.get("photo_source"):
+            doc.photo_source = "ZKTeco"
+    except Exception:
+        pass
+
+
+def _remember_photo_source_db(employee):
+    """Note in the database that the picture on the Employee is the device's."""
+    if not _photo_source_field_available():
+        return
+    try:
+        if not frappe.db.get_value("Employee", employee, "photo_source"):
+            frappe.db.set_value(
+                "Employee", employee, "photo_source", "ZKTeco", update_modified=False
+            )
     except Exception:
         pass
 
@@ -421,9 +472,10 @@ def sync_employee_photo(employee, emp_code, cfg=None, roster=None, dry_run=False
     cfg = cfg or frappe.get_single("ZKTeco Config")
     emp_code = str(emp_code or "").strip()
 
-    # An Aadhaar photo on the Employee wins over the device's picture.
-    if _photo_managed_elsewhere(employee):
-        return "aadhaar_managed"
+    # An Aadhaar photo on the Employee wins over the device's picture - but
+    # the device picture is still fetched and kept, so the HR manager can
+    # switch back and forth at any time.
+    device_photo_may_be_shown = _device_photo_may_be_shown(employee)
 
     try:
         photos = get_device_photos(cfg, use_cache=not fresh)
@@ -454,10 +506,14 @@ def sync_employee_photo(employee, emp_code, cfg=None, roster=None, dry_run=False
     # the picture on disk is still the device's picture.
     device_stamp = _device_stamp(photo)
     if device_stamp and _applied_stamp(employee) == device_stamp:
-        current_url = frappe.db.get_value("Employee", employee, "image")
+        current_url = _device_photo_url(employee)
         if current_url:
             user_id = frappe.db.get_value("Employee", employee, "user_id")
-            if user_id and not frappe.db.get_value("User", user_id, "user_image"):
+            if (
+                device_photo_may_be_shown
+                and user_id
+                and not frappe.db.get_value("User", user_id, "user_image")
+            ):
                 _set_user_image(employee, user_id, current_url)
             return "unchanged"
 
@@ -472,13 +528,18 @@ def sync_employee_photo(employee, emp_code, cfg=None, roster=None, dry_run=False
         # missing (this happens for photos applied before the stamp existed).
         _remember_stamp(employee, device_stamp, photo.get("bio_photo"))
         user_id = frappe.db.get_value("Employee", employee, "user_id")
-        if user_id and not frappe.db.get_value("User", user_id, "user_image"):
+        if (
+            device_photo_may_be_shown
+            and user_id
+            and not frappe.db.get_value("User", user_id, "user_image")
+        ):
             _set_user_image(employee, user_id, current_url)
         return "unchanged"
 
     if dry_run:
         return "updated"
 
+    keep_separately = _zkteco_photo_field_available()
     file_doc = save_file(
         fname=f"{FILE_PREFIX}{emp_code}.jpg",
         content=content,
@@ -487,7 +548,7 @@ def sync_employee_photo(employee, emp_code, cfg=None, roster=None, dry_run=False
         folder=ATTACH_FOLDER,
         decode=False,
         is_private=0,
-        df="image",
+        df="zkteco_photo" if keep_separately else "image",
     )
     url = file_doc.file_url
 
@@ -497,21 +558,29 @@ def sync_employee_photo(employee, emp_code, cfg=None, roster=None, dry_run=False
     # picture onto the linked User by itself.
     try:
         doc = frappe.get_doc("Employee", employee)
-        doc.image = url
+        if keep_separately:
+            doc.zkteco_photo = url
+        if device_photo_may_be_shown:
+            doc.image = url
+            _remember_photo_source(doc)
         doc.save(ignore_permissions=True)
     except Exception:
         # A dirty Employee record (duplicate user, disabled user, bad dates)
         # must not stop the picture from landing.
-        frappe.db.set_value("Employee", employee, "image", url, update_modified=False)
+        if keep_separately:
+            frappe.db.set_value("Employee", employee, "zkteco_photo", url, update_modified=False)
+        if device_photo_may_be_shown:
+            frappe.db.set_value("Employee", employee, "image", url, update_modified=False)
+            _remember_photo_source_db(employee)
 
-    _set_user_image(employee, user_id, url)
+    if device_photo_may_be_shown:
+        _set_user_image(employee, user_id, url)
     _remember_stamp(employee, device_stamp, photo.get("bio_photo"))
-    _remember_photo_source(employee)
 
     _delete_superseded_photos(employee, file_doc.file_name)
 
     frappe.db.commit()
-    return "updated"
+    return "updated" if device_photo_may_be_shown else "aadhaar_managed"
 
 
 def sync_profile_photos(dry_run=False):
