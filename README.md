@@ -2,7 +2,7 @@
 
 Frappe/ERPNext app for employee attendance management, shift scheduling, and WhatsApp notifications.
 
-**Current Version:** v0.2.0 (2026-07-26)
+**Current Version:** v0.3.0 (2026-12-16)
 
 ---
 
@@ -19,7 +19,7 @@ Frappe/ERPNext app for employee attendance management, shift scheduling, and Wha
 - **Punch Pairing** - Smart IN/OUT pairing with overnight shift support
 - **Deduplication** - Automatic deduplication of shift recalculation jobs
 
-### WhatsApp Notifications (v0.2.0)
+### WhatsApp Notifications (v0.2.0+)
 - **Real-time Checkin Alerts** — IN/OUT notifications via self-hosted OpenWA
 - **Instant delivery** — `after_insert` hook with `enqueue_after_commit=True`
 - **Cron fallback** — Every 5 min catches any missed notifications
@@ -37,7 +37,7 @@ Frappe/ERPNext app for employee attendance management, shift scheduling, and Wha
 
 ---
 
-## Release v0.2.0 (2026-07-26)
+## Release v0.3.0 (2026-12-16)
 
 | Feature | Details |
 |---------|---------|
@@ -47,6 +47,8 @@ Frappe/ERPNext app for employee attendance management, shift scheduling, and Wha
 | **Shift Lock** | Payroll integration — auto-lock on Salary Slip submit |
 | **WhatsApp Notifications** | Instant (webhook) + cron fallback, systemd worker persistence |
 | **Test Fixtures** | `test_*.py` scripts with pytest, 80%+ coverage |
+| **ZKTeco Photo Sync** | Face photos from device photo table; `Employee.image` sync |
+| **Developer Mode** | Disabled on all sites (kreativ216, kreativ316, krunal_test) |
 
 ---
 
@@ -83,6 +85,7 @@ kreativ_attendance/
 │   ├── service.py          # Shift recalculation service (bulk SQL)
 │   ├── lock.py             # Shift lock mechanism
 │   ├── whatsapp.py         # WhatsApp notifications via OpenWA
+│   ├── photo_sync.py       # ZKTeco face photo sync
 │   └── hooks.py            # Document event hooks
 ├── doctype/
 │   ├── employee_shift/             # Shift definitions
@@ -100,6 +103,7 @@ kreativ_attendance/
 - **Shift Recalculation** - Queued per employee/month (deduplicated)
 - **WhatsApp Notifications** - Short queue, 60s timeout, systemd persistence
 - **Salary Slip Lock** - On submit, locks employee shifts for period
+- **ZKTeco Photo Sync** - Sync face photos from device photo table
 
 ---
 
@@ -108,6 +112,19 @@ kreativ_attendance/
 ```bash
 bench --site your-site run-tests --module kreativ_attendance.attendance.tests.run_all_tests
 ```
+
+---
+
+## ZKTeco Photo Sync (v0.3.0+)
+
+Face photos live in the device's OWN photo table (`/iclock/biophoto/table/`, 77 rows):
+- Bytes at `/files/<bio_photo>` (not `user_photo` which 404s)
+- `Employee.image` updated via `Employee.update_user()` copies to `User.user_image`
+- Device's `register_time` stamp stored on Employee
+- Daily job: 2 requests, **0 downloads** (was 78 req / 70s)
+- Photo applied when device name matches Employee name (code 120: GAUTAM MAHTO vs ERP GAUTAM KUMAR → skipped)
+- Unreachable device must RAISE, not return `{}`
+- List grid draws thumbnail via `doctype_list_js` hook (`zkteco_photo_list.js`)
 
 ---
 
